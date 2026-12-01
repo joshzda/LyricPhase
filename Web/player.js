@@ -8,6 +8,10 @@
   var paired = true, online = false, sending = false, busyPair = false;
   var noticeTimer, loadedLyrics = false;
   var slider = el('seek'), drag = null, pendingSeek = null;
+  var volumeButton = el('volumeButton'), volumePanel = el('volumePanel'), volumeRange = el('volumeRange');
+  var volumeRevision = 0, volumeTouch = null, confirmedVolume = null, volumeWriting = false;
+  var modeLabels = {order:'顺序播放', single:'单曲循环', shuffle:'随机播放'};
+  var modeRevision = 0, modeWriting = false, modeReading = false, nextModeRead = 0, shownMode = '';
   var awake = null, awakeTried = false, pageActive = true;
   var awakeOption = el('keepAwake');
   try { awakeOption.checked = localStorage.getItem('lyricphase.keepAwake') !== 'off'; } catch (ignore) {}
@@ -136,6 +140,9 @@
   }
   function controls() {
     var enabled = online && state && state.key && !sending;
+    volumeButton.disabled = !online || !paired || volumeWriting;
+    el('modeButton').disabled = !online || !paired || modeWriting;
+    if ((!online || !paired) && !volumePanel.hidden) { closeVolume(); }
     slider.disabled = !(enabled && paired && state.canSeek && state.duration >= 1);
     if (drag && (slider.disabled || drag.key !== state.key)) { clearDrag(); }
     el('previous').disabled = el('toggle').disabled = el('next').disabled = !enabled;
@@ -143,6 +150,119 @@
     el('toggleShape').setAttribute('d', playing ? 'M8 6h6v20H8zM18 6h6v20h-6z' : 'M10 6l16 10-16 10z');
     el('toggle').setAttribute('aria-label', playing ? '暂停' : '播放');
   }
+  function syncMode(advance) {
+    var revision = ++modeRevision;
+    modeWriting = advance;
+    modeReading = !advance;
+    controls();
+    request(advance ? 'POST' : 'GET', advance ? '/api/control/mode' : '/api/mode', null, function (status, data) {
+      if (revision !== modeRevision) { return; }
+      modeWriting = false;
+      modeReading = false;
+      controls();
+      if (status !== 200 || !modeLabels[data.mode]) {
+        nextModeRead = Date.now() + 5000;
+        if (advance) { message(data.error || '无法确认 QQ 音乐播放模式'); }
+        return;
+      }
+      nextModeRead = 0;
+      if (advance) { message(modeLabels[data.mode]); }
+      if (shownMode === data.mode) { return; }
+      shownMode = data.mode;
+      el('modeLoop').setAttribute('display', data.mode === 'shuffle' ? 'none' : 'inline');
+      el('modeShuffle').setAttribute('display', data.mode === 'shuffle' ? 'inline' : 'none');
+      el('modeSingle').setAttribute('display', data.mode === 'single' ? 'inline' : 'none');
+      var label = modeLabels[data.mode] + '，轻点切换播放模式';
+      el('modeButton').setAttribute('aria-label', label);
+      el('modeButton').title = label;
+    });
+  }
+  el('modeButton').onclick = function () { if (!modeWriting) { syncMode(true); } };
+  function showVolume(value) {
+    volumeRange.value = value;
+    volumeRange.setAttribute('aria-valuetext', value + '%');
+    el('volumeFill').style.height = value + '%';
+    el('volumeValue').textContent = value + '%';
+  }
+  function closeVolume() {
+    volumeRevision++;
+    volumeTouch = null;
+    volumePanel.hidden = true;
+    volumeButton.setAttribute('aria-expanded', 'false');
+  }
+  function syncVolume(value) {
+    var writing = typeof value === 'number', revision = ++volumeRevision;
+    if (writing && value === confirmedVolume) { return; }
+    volumeRange.disabled = true;
+    volumeWriting = writing;
+    controls();
+    request(writing ? 'POST' : 'GET', writing ? '/api/control/volume' : '/api/volume',
+      writing ? String(value) : null, function (status, data) {
+        if (writing) { volumeWriting = false; controls(); }
+        if (revision !== volumeRevision) { return; }
+        if (status !== 200 || typeof data.volume !== 'number') {
+          closeVolume(); message(data.error || '无法确认 QQ 音乐音量'); return;
+        }
+        confirmedVolume = data.volume;
+        showVolume(confirmedVolume);
+        volumeRange.disabled = false;
+      });
+  }
+  volumeButton.onclick = function () {
+    if (!volumePanel.hidden) { closeVolume(); return; }
+    volumePanel.hidden = false;
+    volumeButton.setAttribute('aria-expanded', 'true');
+    confirmedVolume = null;
+    el('volumeValue').textContent = '…';
+    el('volumeFill').style.height = '0%';
+    syncVolume();
+  };
+  function volumeStop(value) {
+    var offset = (value - confirmedVolume) / 10;
+    var lower = Math.max(0, confirmedVolume + Math.floor(offset) * 10);
+    var upper = Math.min(100, confirmedVolume + Math.ceil(offset) * 10);
+    return value - lower < upper - value ? lower : upper;
+  }
+  volumeRange.oninput = function () { showVolume(volumeStop(Number(this.value))); };
+  volumeRange.onchange = function () { syncVolume(volumeStop(Number(this.value))); };
+  volumeRange.onkeydown = function (event) {
+    if (event.keyCode < 37 || event.keyCode > 40 || this.disabled) { return; }
+    event.preventDefault();
+    var value = Math.max(0, Math.min(100, confirmedVolume + (event.keyCode === 38 || event.keyCode === 39 ? 10 : -10)));
+    showVolume(value); syncVolume(value);
+  };
+  function touchVolume(touch) {
+    var rail = el('volumeFill').parentNode.getBoundingClientRect();
+    showVolume(volumeStop(100 * Math.max(0, Math.min(1, (rail.bottom - touch.clientY) / rail.height))));
+  }
+  // 老 Safari 的 range 横向旋转后，使用屏幕纵坐标处理手指拖动。
+  volumeRange.addEventListener('touchstart', function (event) {
+    if (volumeRange.disabled || volumeTouch !== null) { return; }
+    var touch = event.changedTouches[0];
+    event.preventDefault(); volumeTouch = touch.identifier; touchVolume(touch);
+  }, false);
+  function volumeGesture(event) {
+    for (var i = 0; i < event.changedTouches.length; i++) {
+      var touch = event.changedTouches[i];
+      if (touch.identifier !== volumeTouch) { continue; }
+      event.preventDefault();
+      if (event.type === 'touchcancel') { volumeTouch = null; showVolume(confirmedVolume); return; }
+      touchVolume(touch);
+      if (event.type === 'touchend') { volumeTouch = null; syncVolume(Number(volumeRange.value)); }
+      return;
+    }
+  }
+  volumeRange.addEventListener('touchmove', volumeGesture, false);
+  volumeRange.addEventListener('touchend', volumeGesture, false);
+  volumeRange.addEventListener('touchcancel', volumeGesture, false);
+  function dismissVolume(event) {
+    if (!volumePanel.hidden && !el('volumeControl').contains(event.target)) { closeVolume(); }
+  }
+  document.addEventListener('touchstart', dismissVolume, false);
+  document.addEventListener('click', dismissVolume, false);
+  document.addEventListener('keydown', function (event) {
+    if (event.keyCode === 27 && !volumePanel.hidden) { closeVolume(); volumeButton.focus(); }
+  });
   function clock(n) {
     n = Math.floor(n || 0);
     return Math.floor(n / 60) + ':' + ('0' + (n % 60)).slice(-2);
@@ -243,6 +363,7 @@
     state = data; online = true; anchor = performance.now();
     if (!wasOnline) { message(''); }
     showPair(false);
+    if (!modeWriting && !modeReading && (!wasOnline || Date.now() >= nextModeRead)) { syncMode(false); }
     el('title').textContent = data.title || 'QQ 音乐';
     el('artist').textContent = data.artist;
     el('device').textContent = data.device;
@@ -364,11 +485,13 @@
     });
   };
   function suspend() {
+    closeVolume();
     clearDrag();
     pageActive = false; awakeTried = false;
     stopAwake(); closeSettings(); clearTimeout(pollTimer);
   }
   function resume() {
+    nextModeRead = 0;
     pageActive = true;
     if (!awakeTried) { startAwake(); }
     refresh();

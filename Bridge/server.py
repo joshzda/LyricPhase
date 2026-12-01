@@ -132,6 +132,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(200, (WEB/name).read_bytes(), kind)
         if not self.authorized():
             return self.reply(401, {'device':DEVICE})
+        if path == '/api/volume':
+            return self.volume()
+        if path == '/api/mode':
+            return self.playback_mode()
         try:
             state = player.state()
             if path == '/api/state':
@@ -146,6 +150,36 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {})
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return self.reply(503, {'error':'暂时无法读取 QQ 音乐'})
+
+    def playback_mode(self, advance=False):
+        with control_lock:
+            result = press('mode-next' if advance else 'mode')
+            if advance and result in ('order','single','shuffle'):
+                # 切换会重建 QQ 音乐菜单，旧菜单项仍保留之前的勾选状态。
+                deadline = time.monotonic() + 1.5
+                while press('mode') != result:
+                    if time.monotonic() >= deadline:
+                        return self.reply(409, {'error':'QQ 音乐未确认播放模式'})
+                    time.sleep(0.06)
+        if result in ('order','single','shuffle'):
+            return self.reply(200, {'mode':result})
+        return self.reply(409, {'error':result})
+
+    def volume(self, setting=False):
+        command = 'volume'
+        if setting:
+            length = self.headers.get('Content-Length', '')
+            if length not in ('1', '2', '3'):
+                return self.reply(400, {'error':'音量无效'})
+            value = self.rfile.read(int(length))
+            if not re.fullmatch(rb'(?:100|[1-9]?[0-9])', value):
+                return self.reply(400, {'error':'音量无效'})
+            command += ' ' + value.decode('ascii')
+        with control_lock:
+            result = press(command)
+        if result.isdigit() and 0 <= int(result) <= 100:
+            return self.reply(200, {'volume':int(result)})
+        return self.reply(409, {'error':result})
 
     def seek(self):
         length = self.headers.get('Content-Length', '')
@@ -196,6 +230,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {})
         if self.path == '/api/control/seek':
             return self.seek()
+        if self.path == '/api/control/volume':
+            return self.volume(setting=True)
+        if self.path == '/api/control/mode':
+            return self.playback_mode(advance=True)
         action = self.path.split('/')[-1]
         if self.path != '/api/control/'+action or action not in ('play','pause','next','previous'):
             return self.reply(404, {})
