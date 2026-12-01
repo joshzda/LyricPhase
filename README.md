@@ -1,20 +1,28 @@
 # LyricPhase
 
-把 iPad mini 2 放在桌上，查看 Mac 正在播放的 QQ 音乐、同步歌词和专辑封面，并可暂停、继续和切歌。网页针对 iOS 10.3.3 Safari，声音由 Mac 播放。
+我有一台闲置的 iPad mini 2，想把它放在桌上当作专用歌词屏。这样，用 Mac 听 QQ 音乐时，抬眼就能看歌词，伸手就能切歌。于是有了 LyricPhase。
+
+音乐仍由 Mac 播放。iPad 用 Safari 显示歌名、歌手、专辑封面和逐行同步的歌词，轻点即可播放、暂停或切换上一首、下一首。遥控页针对 iOS 10.3.3 设计。
 
 ## 在 Mac 上启动
 
-1. 使用中文界面的 QQ 音乐。开发验证使用 QQ 音乐 11.11.1。Mac 需要 Swift 命令行工具（包括系统 Python 3.9 或更高版本）和 Homebrew 提供的 `media-control`。可分别用 `xcode-select --install`、`brew install media-control` 安装。
-2. 从源码构建时，在项目根目录双击 `build.command` 编译，然后打开生成的 `build/LyricPhase.app`。日常使用直接打开该应用即可。要在第二台 Mac 上使用，可运行 `./build.command --portable` 生成 `build/LyricPhase-Mac.zip`，复制过去后解压运行。该包支持 Apple 芯片 macOS 12 起、Intel macOS 14 起，同样需要 Python 3 和 media-control。若需要登录时启动，可将应用添加到系统设置的登录项。
-3. 点击菜单栏「♫ LyricPhase → 授权播放控制」，在系统设置的「隐私与安全性 → 辅助功能」中启用 LyricPhase。Mac 如询问本地网络或入站连接权限，请允许。请保持助手运行，并在 QQ 音乐中打开歌单。
-4. iPad 连到相同的可信局域网，在 Safari 打开菜单列出的地址，输入 Mac 上显示的六位配对码。通过 Safari 的分享菜单选择「添加到主屏幕」。独立启动后若再次出现配对页，重新输入配对码即可。两台 Mac 可分别添加并命名。
-5. 连接困难时，尝试菜单中的局域网 IP 地址。Mac 睡眠期间，页面会显示失联，恢复连接后重新同步。页面与 Mac 通过局域网 HTTP 通信，歌词与备用封面由 Mac 通过 HTTPS 读取。
+使用中文版 QQ 音乐（开发时验证的版本为 11.11.1）。从源码构建需要 Xcode 命令行工具。Mac 端服务使用 uv 管理的 Python 3.13，仅依赖 Python 标准库。首次安装命令行工具可运行 `xcode-select --install`。
 
-## 实现与维护
+在项目根目录运行以下命令。uv 会读取仓库中的 `.python-version` 安装对应版本。
 
-本地构建使用临时签名。更新后，如果网页能显示歌曲、控制时仍提示授权，macOS 可能保留了旧构建的授权记录。在「隐私与安全性 → 辅助功能」中用减号移除旧的「LyricPhase」，将实际启动的 `LyricPhase.app` 从 Finder 拖入列表并启用，然后回到遥控页重试。
+```sh
+brew install uv media-control
+uv python install
+./build.command
+open build/LyricPhase.app
+```
 
-- Swift 菜单栏应用通过辅助功能操作 QQ 音乐的播放菜单。Python 标准库服务监听 8765 端口，通过管道将限定的播放动作交给 Swift。
-- 播放状态来自按应用标识查询的 media-control。播放队列归档用于匹配 QQ 曲目和专辑标识。歌词按曲目标识本地缓存。QQ 更新后，菜单标题、队列格式或歌词服务可能需要适配。
-- 页面使用系统字体、静态颗粒纹理、Flexbox 和 XMLHttpRequest。歌词与封面按曲目加载，状态每秒校准，页面恢复时重新同步。
-- 退出菜单栏助手会同时停止网页服务。重新运行生成新的配对码，历史已配对设备可继续使用。
+点开 Mac 菜单栏的「♫ LyricPhase」，选择「授权播放控制」，在系统设置的「隐私与安全性 → 辅助功能」中启用 LyricPhase。日常使用直接打开构建好的应用即可。
+
+## 连接 iPad
+
+1. 让 iPad 和 Mac 接入同一个可信局域网，在 Mac 上用 QQ 音乐播放一首歌。
+2. 在 iPad 的 Safari 中打开 LyricPhase 菜单列出的地址，输入同一菜单中的六位配对码。设备名地址打不开时，可使用菜单中的 IP 地址。
+3. 配对后即可查看歌词和控制播放。想从主屏幕直接打开，可在 Safari 分享菜单中选择「添加到主屏幕」。
+
+要在另一台 Mac 上使用，可运行 `./build.command --portable` 生成双架构分发包 `build/LyricPhase-Mac.zip`。在目标 Mac 上运行 `brew install uv media-control` 和 `uv python install 3.13`。应用启动时优先使用本机已安装的 uv 管理版 Python 3.13，找不到时回退到原有的系统 Python 3.9 或更高版本。

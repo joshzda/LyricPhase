@@ -106,8 +106,8 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
         env["GRAIN_TOKEN"] = token
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         process.environment = env
-        process.executableURL = URL(fileURLWithPath:"/usr/bin/python3")
-        process.arguments = ["-u",resources.appendingPathComponent("Bridge/server.py").path]
+        process.executableURL = URL(fileURLWithPath:"/bin/sh")
+        process.arguments = [resources.appendingPathComponent("Bridge/start.sh").path]
         process.standardInput = input
         process.standardOutput = output
         process.terminationHandler = { _ in DispatchQueue.main.async {

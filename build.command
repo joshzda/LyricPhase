@@ -21,7 +21,8 @@ else
 fi
 cp Mac/Info.plist "$app/Contents/"
 cp Web/* "$app/Contents/Resources/Web/"
-cp Bridge/*.py "$app/Contents/Resources/Bridge/"
+cp .python-version "$app/Contents/Resources/"
+cp Bridge/*.py Bridge/start.sh "$app/Contents/Resources/Bridge/"
 if [ "${1:-}" = "--portable" ]; then
     plutil -insert LSMinimumSystemVersionByArchitecture -json '{"arm64":"12.0","x86_64":"14.0"}' "$app/Contents/Info.plist"
 fi
