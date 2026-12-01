@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="LyricPhase">
+<meta name="theme-color" content="#191a18">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="stylesheet" href="/style.css">
+<title>LyricPhase · QQ 音乐</title>
+</head>
+<body>
+<header><span class="brand"><i class="signal" aria-hidden="true"><b></b><b></b><b></b><b></b></i>LyricPhase</span><span id="device">连接 Mac 中</span></header>
+<main id="player">
+  <section class="album"><div class="sleeve"><div class="record"></div><img id="cover" alt="" hidden></div>
+    <div class="metadata"><h1 id="title">LyricPhase</h1><p id="artist"></p></div>
+  </section>
+  <section class="reading" aria-label="同步歌词">
+    <div id="before" class="line before"></div><div id="current" class="line current">正在连接</div><div id="after" class="line after"></div>
+  </section>
+</main>
+<footer id="transport">
+  <div class="time"><span id="elapsed">0:00</span><div class="rail"><i id="progress"></i></div><span id="duration">0:00</span></div>
+  <div class="buttons">
+    <button id="previous" aria-label="上一首" disabled><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M7 7h3v18H7zM25 7L11 16l14 9z"/></svg></button>
+    <button id="toggle" class="primary" aria-label="播放" disabled><svg viewBox="0 0 32 32" aria-hidden="true"><path id="toggleShape" d="M10 6l16 10-16 10z"/></svg></button>
+    <button id="next" aria-label="下一首" disabled><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M22 7h3v18h-3zM7 7l14 9-14 9z"/></svg></button>
+  </div>
+</footer>
+<section id="pair" hidden><form id="pairForm">
+  <h1>连接这台 Mac</h1><p>点开 Mac 菜单栏的「♫ LyricPhase」，输入六位配对码。</p>
+  <label for="pin">配对码</label><input id="pin" type="text" pattern="[0-9]{6}" maxlength="6" inputmode="numeric" autocomplete="off" required>
+  <button id="pairButton" type="submit">连接</button>
+</form></section>
+<p id="notice" role="status" hidden></p>
+<script src="/player.js"></script>
+</body></html>
