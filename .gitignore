@@ -1,0 +1,17 @@
+# Local app bundles, distribution archives and previews
+/build/
+/.signing/
+
+# macOS metadata
+.DS_Store
+._*
+
+# Python bytecode and local environments
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local configuration
+.env
+.env.*
+!.env.example
