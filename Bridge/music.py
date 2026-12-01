@@ -16,12 +16,12 @@ from pathlib import Path
 BUNDLE = 'com.tencent.QQMusicMac'
 QUEUE = Path.home() / 'Library/Containers' / BUNDLE / 'Data/Library/Application Support/QQMusicMac/iTemp/PlayingList.archive'
 CACHE = Path.home() / 'Library/Caches/com.local.grainplayer/lyrics'
-TOOL = next((p for p in (shutil.which('media-control'), '/opt/homebrew/bin/media-control', '/usr/local/bin/media-control') if p and os.access(p, os.X_OK)), None)
+TOOL = os.environ.get('GRAIN_MEDIA_CONTROL') or shutil.which('media-control')
 
 
 def read_media(artwork=False):
     if not TOOL:
-        raise RuntimeError('请在 Mac 上安装 media-control')
+        raise RuntimeError('无法加载播放信息组件')
     args = [TOOL, 'get', '--bundle-id=' + BUNDLE, '--now']
     if not artwork:
         args.append('--no-artwork')
@@ -29,10 +29,11 @@ def read_media(artwork=False):
     return next((r for r in records if r.get('playing')), next(iter(records), {}))
 
 
-def track_key(record):
+def track_key(record, mid):
     if not record.get('title'):
         return ''
-    fields = [record.get(k) for k in ('title', 'artist', 'album', 'duration','contentItemIdentifier')]
+    # QQ 音乐在同一首歌跳转进度时也会重新生成 contentItemIdentifier。
+    fields = ['mid', mid] if mid else [record.get(k) for k in ('title', 'artist', 'album', 'duration')]
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()[:32]
 
 
@@ -79,25 +80,57 @@ class Player:
         self.last = {}
         self.sample = 0
         self.force_refresh = False
+        self.seek_until = 0
+        self.item_id = None
 
-    def state(self):
+    def did_seek(self, key, seconds):
+        with self.lock:
+            if self.last.get('key') == key:
+                self.last['position'] = seconds
+                self.sample = time.monotonic()
+                self.seek_until = self.sample + 4
+            self.force_refresh = True
+
+    def state(self, fresh=False):
         with self.lock:
             now = time.monotonic()
-            if not self.force_refresh and now - self.sample < 0.3 and self.last:
+            if not fresh and not self.force_refresh and now - self.sample < 0.3 and self.last:
                 return dict(self.last)
             self.force_refresh = False
             record = read_media()
-            key = track_key(record)
+            now = time.monotonic()
+            if (not fresh and not record.get('title') and self.last.get('key')
+                    and now - self.sample < 2):
+                # 跳转时偶尔会读到一帧空信息。控制请求仍会检查播放器的实时曲目。
+                snapshot = dict(self.last)
+                if snapshot['playing']:
+                    snapshot['position'] = min(snapshot['duration'], snapshot['position'] + now - self.sample)
+                return snapshot
+            mid, album_mid = match_song(record) if record.get('title') else ('','')
+            key = track_key(record, mid)
+            item_id = record.get('contentItemIdentifier')
             playing = bool(record.get('playing'))
             duration = float(record.get('duration') or 0)
             position = record.get('elapsedTimeNow') if playing else record.get('elapsedTime')
-            if not playing and key and self.last.get('key') == key:
-                position = self.last['position']
-                if self.last['playing']:
-                    position += min(now - self.sample, 1)
-            position = min(duration, max(0, float(position or 0)))
-            mid, album_mid = match_song(record) if key else ('','')
-            self.last = dict(key=key, mid=mid, albumMid=album_mid, title=record.get('title') or '',
+            position = float(position or 0)
+            if key and self.last.get('key') == key:
+                elapsed = now - self.sample if self.last['playing'] else 0
+                expected = min(duration, self.last['position'] + elapsed)
+                if self.seek_until:
+                    # 指令先于播放状态确认。给旧采样短暂的追赶时间，超时后以播放器为准。
+                    if now < self.seek_until and abs(position - expected) > 1.5:
+                        position = expected
+                    else:
+                        self.seek_until = 0
+                elif not playing and item_id == self.item_id:
+                    position = self.last['position'] + min(elapsed, 1)
+            else:
+                self.seek_until = 0
+            self.item_id = item_id
+            position = min(duration, max(0, position))
+            can_seek = duration > 0 and any(c.get('id') == 24 and c.get('enabled')
+                                            for c in (record.get('supportedCommands') or []))
+            self.last = dict(canSeek=can_seek, key=key, mid=mid, albumMid=album_mid, title=record.get('title') or '',
                              artist=record.get('artist') or '', album=record.get('album') or '',
                              duration=duration, position=position, playing=playing)
             self.sample = now

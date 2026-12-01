@@ -1,5 +1,6 @@
 # Local app bundles, distribution archives and previews
 /build/
+/.signing/
 
 # macOS metadata
 .DS_Store

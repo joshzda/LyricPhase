@@ -1,10 +1,110 @@
 (function () {
   'use strict';
   function el(id) { return document.getElementById(id); }
+  var lyricLeadSeconds = 0.9;
   var state = null, anchor = 0, rows = [], lyricId = null, lyricRetry = 0, lyricLoading = false;
-  var artKey = '', lastLine = '', pollTimer, inflight = null, epoch = 0;
+  var artKey = '', shownArt = '', loadingArt = null, artRetry = 0, clearArtTimer;
+  var lastLine = '', pollTimer, inflight = null, epoch = 0;
   var paired = true, online = false, sending = false, busyPair = false;
   var noticeTimer, loadedLyrics = false;
+  var slider = el('seek'), drag = null, pendingSeek = null;
+  var awake = null, awakeTried = false, pageActive = true;
+  var awakeOption = el('keepAwake');
+  try { awakeOption.checked = localStorage.getItem('lyricphase.keepAwake') !== 'off'; } catch (ignore) {}
+
+  function awakeStatus(text) {
+    el('awakeStatus').textContent = text || (awakeOption.checked ? '轻点歌词页即可启用常亮。' : '使用 iPad 的自动锁定时间。');
+  }
+  awakeStatus();
+
+  function stopAwake() {
+    var session = awake;
+    if (!session) { return; }
+    awake = null;
+    clearTimeout(session.timer);
+    if (session.lock) { session.lock.release().catch(function () {}); }
+    if (session.video) {
+      var video = session.video;
+      video.onplaying = video.onpause = video.onerror = video.ontimeupdate = video.onended = null;
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      el('awakeLight').removeChild(video);
+    }
+    awakeStatus();
+  }
+
+  function startAwake() {
+    if (awake || !awakeOption.checked || document.hidden || !pageActive || el('settingsButton').hidden) { return; }
+    awakeTried = true;
+    var session = {};
+    awake = session;
+    awakeStatus('正在开启…');
+    function started() {
+      if (awake !== session) { return; }
+      clearTimeout(session.timer);
+      awakeStatus('当前已常亮，离开歌词页后恢复自动锁定。');
+    }
+    function failed() {
+      if (awake !== session) { return; }
+      stopAwake();
+    }
+    session.timer = setTimeout(failed, 12000);
+    if (navigator.wakeLock && navigator.wakeLock.request) {
+      navigator.wakeLock.request('screen').then(function (lock) {
+        if (awake !== session) { lock.release().catch(function () {}); return; }
+        session.lock = lock;
+        lock.addEventListener('release', function () {
+          if (awake === session) { session.lock = null; stopAwake(); }
+        });
+        started();
+      }, failed);
+      return;
+    }
+    // 视频放在始终可见的标志内，关闭设置弹窗时也能继续内联播放。
+    var video = session.video = document.createElement('video');
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', '');
+    video.muted = true;
+    video.src = '/awake.mp4';
+    video.onplaying = started;
+    video.onerror = video.onpause = video.onended = failed;
+    video.ontimeupdate = function () {
+      if (video.currentTime >= 6) { video.currentTime = 0; }
+    };
+    el('awakeLight').appendChild(video);
+    try {
+      var attempt = video.play();
+      if (attempt && attempt.catch) { attempt.catch(failed); }
+    } catch (error) { failed(); }
+  }
+
+  function closeSettings() {
+    if (el('settings').hidden) { return; }
+    el('settings').hidden = true;
+    el('settingsButton').setAttribute('aria-expanded', 'false');
+    if (!el('settingsButton').hidden) { el('settingsButton').focus(); }
+  }
+  el('settingsButton').onclick = function () {
+    el('settings').hidden = false;
+    this.setAttribute('aria-expanded', 'true');
+    el('closeSettings').focus();
+  };
+  el('closeSettings').onclick = closeSettings;
+  el('settings').onclick = function (event) { if (event.target === this) { closeSettings(); } };
+  el('settings').onkeydown = function (event) {
+    if (event.keyCode === 27) { closeSettings(); }
+    if (event.keyCode === 9) {
+      event.preventDefault();
+      (document.activeElement === awakeOption ? el('closeSettings') : awakeOption).focus();
+    }
+  };
+  awakeOption.onchange = function () {
+    try { localStorage.setItem('lyricphase.keepAwake', this.checked ? 'on' : 'off'); } catch (ignore) {}
+    if (this.checked) { startAwake(); } else { stopAwake(); awakeStatus(); }
+  };
+  document.addEventListener('touchend', startAwake, false);
+  document.addEventListener('click', startAwake, false);
 
   function request(method, path, body, done) {
     var xhr = new XMLHttpRequest();
@@ -28,14 +128,19 @@
   }
   function showPair(visible) {
     paired = !visible;
+    el('settingsButton').hidden = visible;
+    if (visible) { stopAwake(); closeSettings(); awakeTried = false; }
+    else if (!awakeTried) { startAwake(); }
     el('pair').hidden = !visible;
     el('player').hidden = el('transport').hidden = visible;
   }
   function controls() {
     var enabled = online && state && state.key && !sending;
+    slider.disabled = !(enabled && paired && state.canSeek && state.duration >= 1);
+    if (drag && (slider.disabled || drag.key !== state.key)) { clearDrag(); }
     el('previous').disabled = el('toggle').disabled = el('next').disabled = !enabled;
     var playing = state && state.playing;
-    el('toggleShape').setAttribute('d', playing ? 'M8 6h6v20H8zM19 6h6v20h-6z' : 'M10 6l16 10-16 10z');
+    el('toggleShape').setAttribute('d', playing ? 'M8 6h6v20H8zM18 6h6v20h-6z' : 'M10 6l16 10-16 10z');
     el('toggle').setAttribute('aria-label', playing ? '暂停' : '播放');
   }
   function clock(n) {
@@ -57,12 +162,22 @@
     if (!state) { return 0; }
     return Math.min(state.duration, state.position + (state.playing && online ? Math.max(0, (performance.now() - anchor) / 1000) : 0));
   }
+  function renderProgress(display) {
+    var fraction = state.duration ? Math.min(1, display / state.duration) : 0;
+    el('elapsed').textContent = clock(display);
+    el('duration').textContent = clock(state.duration);
+    el('progress').style.transform = 'scaleX(' + fraction + ')';
+    el('thumb').style.left = (fraction * 100) + '%';
+    slider.max = Math.floor(state.duration);
+    slider.value = Math.floor(display);
+    slider.setAttribute('aria-valuetext', clock(display) + ' / ' + clock(state.duration));
+    if (drag) { el('preview').textContent = clock(display); }
+  }
   function render() {
     if (!state || document.hidden || !paired) { return; }
     var pos = position(), i = -1;
-    el('elapsed').textContent = clock(pos);
-    el('duration').textContent = clock(state.duration);
-    el('progress').style.transform = 'scaleX(' + (state.duration ? pos / state.duration : 0) + ')';
+    var preview = drag || pendingSeek;
+    renderProgress(preview && preview.key === state.key ? preview.seconds : pos);
     if (!state.key) { line('', '等待 QQ 音乐播放', ''); return; }
     if (!rows.length) { line('', lyricLoading ? '正在读取歌词' : '暂无同步歌词', ''); return; }
     while (i + 1 < rows.length && rows[i+1][0] <= pos) { i++; }
@@ -77,10 +192,51 @@
     request('GET', '/lyrics/' + encodeURIComponent(id), null, function (status, data) {
       if (lyricId !== id) { return; }
       lyricLoading = false;
-      if (status === 200 && Array.isArray(data)) { rows = data; loadedLyrics = true; }
+      if (status === 200 && Array.isArray(data)) {
+        // 只调整歌词的显示时刻。密集短句最多提前半个句间距，同一时间戳一起切换。
+        var previousStart = 0, displayAt = 0;
+        rows = data.map(function (row) {
+          var start = row[0];
+          if (start !== previousStart) {
+            displayAt = start - Math.min(lyricLeadSeconds, (start - previousStart) / 2);
+            previousStart = start;
+          }
+          return [displayAt, row[1]];
+        });
+        loadedLyrics = true;
+      }
       else { lyricRetry = Date.now() + 15000; }
       render();
     });
+  }
+  function updateCover(key) {
+    if (artKey !== key) {
+      clearTimeout(clearArtTimer);
+      artKey = key; loadingArt = null; artRetry = 0;
+      if (!key) {
+        // QQ 音乐重新发布播放信息时，短暂的空状态无需清空已显示的图片。
+        clearArtTimer = setTimeout(function () { el('cover').hidden = true; }, 1600);
+      }
+    }
+    if (!key) { return; }
+    if (shownArt === key) { el('cover').hidden = false; return; }
+    if (loadingArt || Date.now() < artRetry) { return; }
+    var image = new Image();
+    loadingArt = image;
+    image.alt = '';
+    image.onload = function () {
+      if (loadingArt !== image) { return; }
+      var old = el('cover');
+      image.id = 'cover';
+      old.parentNode.replaceChild(image, old);
+      shownArt = key; loadingArt = null;
+    };
+    image.onerror = function () {
+      if (loadingArt !== image) { return; }
+      el('cover').hidden = true;
+      loadingArt = null; artRetry = Date.now() + 10000;
+    };
+    image.src = '/art/' + encodeURIComponent(key);
   }
   function accept(data) {
     var wasOnline = online;
@@ -90,17 +246,7 @@
     el('title').textContent = data.title || 'QQ 音乐';
     el('artist').textContent = data.artist;
     el('device').textContent = data.device;
-    if (artKey !== data.key) {
-      artKey = data.key;
-      var key = artKey, img = el('cover');
-      img.hidden = true;
-      img.removeAttribute('src');
-      if (key) {
-        var preload = new Image();
-        preload.onload = function () { if (artKey === key) { img.src = preload.src; img.hidden = false; } };
-        preload.src = '/art/' + encodeURIComponent(key);
-      }
-    }
+    updateCover(data.key);
     updateLyrics(data.mid);
     controls(); render();
   }
@@ -112,7 +258,7 @@
       if (epoch !== revision) { return; }
       inflight = null;
       if (status === 401) {
-        online = false; showPair(true); el('device').textContent = data.device || 'Mac';
+        online = false; showPair(true); controls(); el('device').textContent = data.device || 'Mac';
         return;
       }
       if (status === 200 && typeof data.position === 'number') { accept(data); }
@@ -129,15 +275,81 @@
     if (inflight) { inflight.abort(); inflight = null; }
     poll();
   }
-  function command(action) {
+  function command(action, seek) {
     if (!online || !state || !state.key || sending) { return; }
     sending = true; controls();
-    request('POST','/api/control/' + action,null,function (status, data) {
+    pendingSeek = seek || null;
+    var body = seek ? JSON.stringify({key: seek.key, position: seek.seconds}) : null;
+    request('POST','/api/control/' + action,body,function (status, data) {
       sending = false;
+      pendingSeek = null;
+      if (status === 200 && seek && state.key === seek.key) {
+        state.position = seek.seconds; anchor = performance.now();
+      }
       if (status !== 200) { message(data.error || '未收到操作确认'); }
-      controls(); refresh();
+      controls(); render(); refresh();
     });
   }
+  function clearDrag() {
+    drag = null;
+    el('preview').hidden = true;
+    slider.parentNode.classList.remove('active');
+  }
+  function moveDrag(x) {
+    var rail = drag.rail;
+    if (!rail.width) { return; }
+    var fraction = Math.max(0, Math.min(1, (x - rail.left) / rail.width));
+    drag.seconds = Math.round(fraction * Math.floor(state.duration));
+    renderProgress(drag.seconds);
+  }
+  function beginDrag(event, x, id) {
+    if (slider.disabled || drag) { return; }
+    event.preventDefault();
+    drag = {key: state.key, id: id, seconds: 0, rail: el('progress').parentNode.getBoundingClientRect()};
+    slider.parentNode.classList.add('active');
+    el('preview').hidden = false;
+    moveDrag(x);
+  }
+  function endDrag(x) {
+    moveDrag(x);
+    var target = drag;
+    clearDrag();
+    command('seek', target);
+  }
+  // iOS 10 Safari 使用 Touch Events，按触点编号跟踪，避免第二根手指触发提交。
+  function activeTouch(event) {
+    for (var i = 0; drag && i < event.changedTouches.length; i++) {
+      if (event.changedTouches[i].identifier === drag.id) { return event.changedTouches[i]; }
+    }
+  }
+  slider.addEventListener('touchstart', function (event) {
+    var touch = event.changedTouches[0];
+    beginDrag(event, touch.clientX, touch.identifier);
+  }, false);
+  slider.addEventListener('touchmove', function (event) {
+    var touch = activeTouch(event);
+    if (touch) { event.preventDefault(); moveDrag(touch.clientX); }
+  }, false);
+  slider.addEventListener('touchend', function (event) {
+    var touch = activeTouch(event);
+    if (touch) { event.preventDefault(); endDrag(touch.clientX); }
+  }, false);
+  slider.addEventListener('touchcancel', function (event) {
+    if (activeTouch(event)) { clearDrag(); render(); }
+  }, false);
+  slider.onmousedown = function (event) {
+    if (!event.button) { beginDrag(event, event.clientX, 'mouse'); }
+  };
+  window.addEventListener('mousemove', function (event) {
+    if (drag && drag.id === 'mouse') { moveDrag(event.clientX); }
+  });
+  window.addEventListener('mouseup', function (event) {
+    if (drag && drag.id === 'mouse') { endDrag(event.clientX); }
+  });
+  window.addEventListener('blur', function () { clearDrag(); render(); });
+  slider.onchange = function () {
+    if (!slider.disabled && !drag) { command('seek', {key: state.key, seconds: Number(slider.value)}); }
+  };
   el('previous').onclick = function () { command('previous'); };
   el('next').onclick = function () { command('next'); };
   el('toggle').onclick = function () { command(state && state.playing ? 'pause' : 'play'); };
@@ -151,11 +363,21 @@
       else { message(data.error || '连接失败，请重试'); }
     });
   };
-  document.addEventListener('visibilitychange', function () {
-    if (document.hidden) { clearTimeout(pollTimer); return; }
+  function suspend() {
+    clearDrag();
+    pageActive = false; awakeTried = false;
+    stopAwake(); closeSettings(); clearTimeout(pollTimer);
+  }
+  function resume() {
+    pageActive = true;
+    if (!awakeTried) { startAwake(); }
     refresh();
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { suspend(); } else { resume(); }
   });
-  window.addEventListener('pageshow', refresh);
+  window.addEventListener('pageshow', resume);
+  window.addEventListener('pagehide', suspend);
   window.addEventListener('online', refresh);
   setInterval(render, 200);
   poll();

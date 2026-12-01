@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from music import Player, lyrics, read_media, track_key
+from music import Player, lyrics, match_song, read_media, track_key
 
 WEB = Path(__file__).resolve().parent.parent / 'Web'
 DEVICE = os.environ['GRAIN_DEVICE']
@@ -29,24 +29,23 @@ failures = {}
 
 
 def press(action):
-    with control_lock:
-        request_id = secrets.token_hex(8)
-        print('command', request_id, action, flush=True)
-        deadline = time.monotonic() + 6
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.monotonic()))
-            if not ready:
-                break
-            parts = sys.stdin.readline().strip().split(' ', 1)
-            if len(parts) == 2 and parts[0] == request_id:
-                return parts[1]
-        return 'Mac 控制超时'
+    request_id = secrets.token_hex(8)
+    print('command', request_id, action, flush=True)
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.monotonic()))
+        if not ready:
+            break
+        parts = sys.stdin.readline().strip().split(' ', 1)
+        if len(parts) == 2 and parts[0] == request_id:
+            return parts[1]
+    return 'Mac 控制超时'
 
 
 @functools.lru_cache(maxsize=3)
 def cover(key, album_mid):
     r = read_media(artwork=True)
-    if track_key(r) != key:
+    if track_key(r, match_song(r)[0]) != key:
         raise LookupError
     data = base64.b64decode(r.get('artworkData') or '')
     if not data and isinstance(album_mid,str) and re.fullmatch('[a-zA-Z0-9]+', album_mid):
@@ -83,6 +82,36 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, status, obj):
         self.send_data(status, json.dumps(obj,ensure_ascii=False).encode())
 
+    def send_awake_video(self):
+        data = (WEB / 'awake.mp4').read_bytes()
+        size = len(data)
+        start, end = 0, size - 1
+        requested = self.headers.get('Range')
+        if requested:
+            # Safari 探测 MP4 头部并按字节范围读取、跳转。
+            match = re.fullmatch(r'bytes=([0-9]{0,19})-([0-9]{0,19})', requested)
+            if match and match[1]:
+                start = int(match[1])
+                if match[2]:
+                    end = min(end, int(match[2]))
+            elif match and match[2]:
+                start = max(0, size - int(match[2]))
+            else:
+                start = size
+            if start > end:
+                self.send_response(416)
+                self.send_header('Content-Range', 'bytes */%d' % size)
+                self.end_headers()
+                return
+        self.send_response(206 if requested else 200)
+        self.send_header('Content-Type', 'video/mp4')
+        self.send_header('Accept-Ranges', 'bytes')
+        self.send_header('Content-Length', str(end - start + 1))
+        if requested:
+            self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
+        self.end_headers()
+        self.wfile.write(data[start:end + 1])
+
     def authorized(self):
         cookie = SimpleCookie()
         try:
@@ -94,6 +123,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path == '/awake.mp4':
+            return self.send_awake_video()
         assets = {'/':('index.html','text/html; charset=utf-8'), '/player.js':('player.js','application/javascript'),
                   '/style.css':('style.css','text/css'), '/grain.png':('grain.png','image/png'), '/icon.png':('icon.png','image/png')}
         if path in assets:
@@ -116,6 +147,32 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return self.reply(503, {'error':'暂时无法读取 QQ 音乐'})
 
+    def seek(self):
+        length = self.headers.get('Content-Length', '')
+        if not re.fullmatch(r'[0-9]{1,3}', length) or not 1 <= int(length) <= 256:
+            return self.reply(400, {})
+        try:
+            payload = json.loads(self.rfile.read(int(length)))
+            key, seconds = payload['key'], payload['position']
+            if (not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{32}', key)
+                    or type(seconds) is not int or seconds < 0):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            return self.reply(400, {'error':'进度无效'})
+        with control_lock:
+            try:
+                state = player.state(fresh=True)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                return self.reply(503, {'error':'暂时无法读取 QQ 音乐'})
+            if state['key'] != key:
+                return self.reply(409, {'error':'歌曲已切换，请重新拖动'})
+            if not state['canSeek'] or seconds > state['duration']:
+                return self.reply(409, {'error':'当前歌曲无法跳到该位置'})
+            result = press('seek ' + str(seconds))
+            if result == 'ok':
+                player.did_seek(key, seconds)
+        return self.reply(200 if result == 'ok' else 409, {'error':'' if result == 'ok' else result})
+
     def do_POST(self):
         if self.headers.get('X-Grain-Request') != '1':
             return self.reply(403, {})
@@ -137,20 +194,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(200,b'{}',cookie='grain='+TOKEN+'; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict')
         if not self.authorized():
             return self.reply(401, {})
+        if self.path == '/api/control/seek':
+            return self.seek()
         action = self.path.split('/')[-1]
         if self.path != '/api/control/'+action or action not in ('play','pause','next','previous'):
             return self.reply(404, {})
-        result = press(action)
-        if result == 'ok':
-            with player.lock:
-                player.force_refresh = True
+        with control_lock:
+            result = press(action)
+            if result == 'ok':
+                with player.lock:
+                    player.force_refresh = True
         return self.reply(200 if result == 'ok' else 409, {'error':'' if result == 'ok' else result})
 
 
 if __name__ == '__main__':
     from music import TOOL
-    if not TOOL:
-        print('error 请先安装 media-control（brew install media-control）', flush=True)
+    if not TOOL or not os.access(TOOL, os.X_OK):
+        print('error 无法加载播放信息组件，请重新安装 LyricPhase', flush=True)
         sys.exit(1)
     try:
         service = ThreadingHTTPServer(('', 8765), Handler)

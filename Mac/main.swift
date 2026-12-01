@@ -9,9 +9,36 @@ func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
     return AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success ? value : nil
 }
 
+// 后台播放器也可响应。始终传入本机来源和 QQ 音乐的 bundle ID。
+private let mediaRemote = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY)
+private func seekQQMusic(to seconds: Double) -> String {
+    typealias Completion = @convention(block) (UInt32, NSArray?) -> Void
+    typealias Send = @convention(c) (UInt32, NSDictionary, AnyObject, NSString, UInt32, DispatchQueue, @escaping Completion) -> Bool
+    typealias LocalOrigin = @convention(c) () -> Unmanaged<AnyObject>?
+    guard let framework = mediaRemote,
+          let sendSymbol = dlsym(framework, "MRMediaRemoteSendCommandToApp"),
+          let originSymbol = dlsym(framework, "MRMediaRemoteGetLocalOrigin"),
+          let positionSymbol = dlsym(framework, "kMRMediaRemoteOptionPlaybackPosition"),
+          let origin = unsafeBitCast(originSymbol, to: LocalOrigin.self)()?.takeUnretainedValue()
+    else { return "当前 macOS 无法定向调整 QQ 音乐进度" }
+    let key = positionSymbol.assumingMemoryBound(to: NSString.self).pointee
+    let done = DispatchSemaphore(value: 0)
+    var accepted = false
+    let send = unsafeBitCast(sendSymbol, to: Send.self)
+    guard send(24, [key: seconds], origin, qqID as NSString, 0, .global(), { error, statuses in
+        accepted = error == 0 && (statuses as? [NSNumber] ?? []).allSatisfy { $0.intValue == 0 }
+        done.signal()
+    }) else { return "QQ 音乐未接受进度调整" }
+    guard done.wait(timeout: .now() + 3) == .success else { return "QQ 音乐未确认进度调整" }
+    return accepted ? "ok" : "QQ 音乐未接受进度调整"
+}
+
 func press(_ command: String) -> String {
     guard AXIsProcessTrusted() else { return "在 Mac 菜单中点击「授权播放控制」" }
     guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: qqID).first else { return "请先在 Mac 打开 QQ 音乐" }
+    if command.hasPrefix("seek "), let seconds = Double(command.dropFirst(5)), seconds.isFinite, seconds >= 0 {
+        return seekQQMusic(to: seconds)
+    }
     let element = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(element, 2)
     let labels = ["next":["下一首","Next","Next Track"], "previous":["上一首","Previous","Previous Track"],
@@ -47,6 +74,28 @@ func addresses() -> [String] {
     return addresses
 }
 
+private func menuBarIcon() -> NSImage {
+    let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+        NSColor.black.set()
+        let strokes = NSBezierPath()
+        strokes.lineWidth = 2
+        strokes.lineCapStyle = .round
+        strokes.lineJoinStyle = .round
+        strokes.move(to: NSPoint(x: 2, y: 12))
+        strokes.line(to: NSPoint(x: 8, y: 12))
+        strokes.move(to: NSPoint(x: 2, y: 8))
+        strokes.line(to: NSPoint(x: 6, y: 8))
+        strokes.move(to: NSPoint(x: 12, y: 5))
+        strokes.line(to: NSPoint(x: 12, y: 15))
+        strokes.line(to: NSPoint(x: 16, y: 12))
+        strokes.stroke()
+        NSBezierPath(ovalIn: NSRect(x: 7, y: 2, width: 6, height: 5)).fill()
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
 final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var item: NSStatusItem!
     var server: Process?
@@ -55,8 +104,10 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var url: String { "http://" + ((SCDynamicStoreCopyLocalHostName(nil) as String?).map { $0 + ".local" } ?? addresses().first ?? "localhost") + ":8765/" }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        item = NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
-        item.button?.title = "♫ LyricPhase"
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = menuBarIcon()
+        item.button?.toolTip = "LyricPhase"
+        item.button?.setAccessibilityLabel("LyricPhase")
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
@@ -104,16 +155,23 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
         env["GRAIN_DEVICE"] = Host.current().localizedName ?? "Mac"
         env["GRAIN_PIN"] = pin
         env["GRAIN_TOKEN"] = token
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        let runtime = resources.appendingPathComponent("Runtime")
+        #if arch(arm64)
+        let python = runtime.appendingPathComponent("python-arm64/bin/python3.13")
+        #else
+        let python = runtime.appendingPathComponent("python-x86_64/bin/python3.13")
+        #endif
+        env["GRAIN_MEDIA_CONTROL"] = runtime.appendingPathComponent("media/bin/media-control").path
+        env["SSL_CERT_FILE"] = env["SSL_CERT_FILE"] ?? "/etc/ssl/cert.pem"
         process.environment = env
-        process.executableURL = URL(fileURLWithPath:"/bin/sh")
-        process.arguments = [resources.appendingPathComponent("Bridge/start.sh").path]
+        process.executableURL = python
+        process.arguments = ["-EsBu", resources.appendingPathComponent("Bridge/server.py").path]
         process.standardInput = input
         process.standardOutput = output
         process.terminationHandler = { _ in DispatchQueue.main.async {
-            if !self.status.hasPrefix("无法") && !self.status.hasPrefix("请先") { self.status = "服务已停止，请检查 Python 3 和端口后重开" }
+            if !self.status.hasPrefix("无法") { self.status = "遥控服务已停止，请重新打开 LyricPhase" }
         } }
-        do { try process.run() } catch { status = "无法启动 Python 3"; return }
+        do { try process.run() } catch { status = "无法启动内置服务，请重新安装 LyricPhase"; return }
         server = process
         DispatchQueue.global().async {
             var buffer = Data()
