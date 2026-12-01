@@ -13,6 +13,7 @@
 </head>
 <body>
 <header><span class="brand"><i class="signal" aria-hidden="true"><b></b><b id="awakeLight"></b><b></b><b></b></i>LyricPhase</span>
+  <time id="localTime" hidden></time>
   <span id="device">连接 Mac 中</span>
   <button id="settingsButton" type="button" aria-label="设置" aria-haspopup="dialog" aria-controls="settings" aria-expanded="false" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m19.4 13 .1-1-.1-1 2-1.6-2-3.4-2.4 1a8 8 0 0 0-1.8-1L14.8 3h-4l-.4 2.8a8 8 0 0 0-1.8 1l-2.5-1-2 3.5L6.3 11l-.1 1 .1 1-2.2 1.7 2 3.5 2.5-1a8 8 0 0 0 1.8 1l.4 2.8h4l.4-2.8a8 8 0 0 0 1.8-1l2.4 1 2-3.4z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12.8" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
@@ -64,7 +65,7 @@
   </div>
 </footer>
 <section id="pair" hidden><form id="pairForm">
-  <h1>连接这台 Mac</h1><p>点开 Mac 菜单栏中带两条短横线的音符图标，在这里输入六位配对码。</p>
+  <h1>连接这台 Mac</h1><p>点开 Mac 菜单栏中由四根高低不同的竖线组成的 LyricPhase 图标，在这里输入六位配对码。</p>
   <label for="pin">配对码</label><input id="pin" type="text" pattern="[0-9]{6}" maxlength="6" inputmode="numeric" autocomplete="off" required>
   <button id="pairButton" type="submit">连接</button>
 </form></section>
@@ -73,6 +74,7 @@
     <div class="settingsHeading"><h2 id="settingsTitle">设置</h2><button type="button" id="closeSettings" aria-label="关闭设置">×</button></div>
     <label class="settingRow" for="keepAwake"><span>保持常亮</span><input id="keepAwake" type="checkbox" aria-describedby="awakeStatus" checked></label>
     <p id="awakeStatus" role="status"></p>
+    <label class="settingRow clockRow" for="showClock"><span>显示时间</span><input id="showClock" type="checkbox"></label>
   </section>
 </div>
 <p id="notice" role="status" hidden></p>

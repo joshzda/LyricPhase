@@ -1,32 +1,47 @@
-# LyricPhase
+<p align="center">
+  <img src="Mac/LyricPhase.svg" width="96" height="96" alt="LyricPhase 四竖线标志">
+</p>
+
+<h1 align="center">LyricPhase</h1>
+
+<p align="center">用 Mac 听 QQ 音乐，让旧 iPad 成为桌上的歌词屏和遥控器。</p>
+
+**目前仅支持 macOS 上的中文版 QQ 音乐**，开发时验证的版本为 11.11.1。声音从 Mac 播放，同一局域网里的 iPad 用 Safari 显示歌词并遥控 QQ 音乐。遥控页针对 iPad mini 2 的 iOS 10.3.3 Safari 设计。
 
 我有一台闲置的 iPad mini 2，想把它放在桌上当作专用歌词屏。这样，用 Mac 听 QQ 音乐时，抬眼就能看歌词，伸手就能切歌。于是有了 LyricPhase。
 
-音乐仍由 Mac 播放。iPad 用 Safari 显示歌名、歌手、专辑封面和逐行同步的歌词，轻点即可播放、暂停或切换上一首、下一首。遥控页针对 iOS 10.3.3 设计。
+## 在 iPad 上能做什么
 
-## 在 Mac 上启动
+- **看歌词**。歌名、歌手、专辑封面和逐行歌词随 Mac 上的播放进度更新。
+- **遥控播放**。可以播放、暂停、切换上一首或下一首、切换播放模式。点扬声器图标，上下拖动滑块即可调节 QQ 音乐的音量。
+- **跳到想听的位置**。拖动进度条时可以预览时间，松手后 QQ 音乐才会跳转。
 
-解压 `LyricPhase-Mac.zip`，将 `LyricPhase.app` 拖到「应用程序」并双击打开。应用自带 Python 和读取播放信息所需的组件。音乐由 Mac 上的中文版 QQ 音乐播放（开发时验证的版本为 11.11.1）。
+## 第一次连接
 
-点开 Mac 菜单栏中带两条短横线的音符图标，选择「授权播放控制」，在系统设置的「隐私与安全性 → 辅助功能」中启用 LyricPhase。日常使用直接打开构建好的应用即可。
+1. **打开 Mac 助手**。如果拿到的是 `LyricPhase-Mac.zip`，先解压，把 `LyricPhase.app` 拖到「应用程序」并打开。应用自带 Python 和播放信息组件。如果拿到的是源码，请先按[源码构建步骤](#从源码构建)生成应用。
+2. **授权播放控制**。点 Mac 菜单栏的四竖线图标，选择「授权播放控制」，在系统设置的「隐私与安全性 → 辅助功能」中启用 LyricPhase。打开中文版 QQ 音乐，播放一首歌。
+3. **用 iPad 配对**。让 iPad 和 Mac 连入同一个可信局域网。在 iPad 的 Safari 中输入 Mac 菜单里包含 `.local` 的完整地址，再输入菜单上的六位配对码。如果设备名地址打不开，改用菜单里同一局域网的 IP 地址。
+4. **添加到主屏幕（可选）**。在 Safari 的分享菜单里选择「添加到主屏幕」，以后就能从 iPad 主屏幕打开歌词页。
 
-## 连接 iPad
+Mac 菜单中，点「复制」会将对应地址放入 **Mac 剪贴板**，菜单栏图标会短暂变成对勾。点「在本机打开」可用 Mac 浏览器预览遥控页。
 
-1. 让 iPad 和 Mac 接入同一个可信局域网，在 Mac 上用 QQ 音乐播放一首歌。
-2. 在 iPad 的 Safari 中打开 LyricPhase 菜单列出的地址，输入同一菜单中的六位配对码。设备名地址打不开时，可使用菜单中的 IP 地址。
-3. 配对后即可查看歌词和控制播放。想从主屏幕直接打开，可在 Safari 分享菜单中选择「添加到主屏幕」。
-4. 歌词页默认保持常亮。如果旧版 Safari 等待触摸才能启用，轻点一下歌词即可。点设备名后的齿轮打开「设置」，可查看常亮状态或关闭开关。这台 iPad 会记住选择；切到后台或离开页面时恢复系统自动锁定。
+## 常用设置
+
+| 在哪里 | 可以设置什么 |
+| --- | --- |
+| Mac 菜单栏 →「设置…」 | 查看 QQ 音乐播放控制授权，修改局域网端口（默认 `8765`）。切换成功后，请在 iPad 上打开菜单里的新地址。下次启动会沿用这个端口。如果新端口被占用，正在运行的服务会继续使用原端口。 |
+| iPad 歌词页 → 设备名旁的齿轮 | 开关「保持常亮」和「显示时间」。默认开启常亮、隐藏时钟。旧版 Safari 若等待触摸才能保持常亮，轻点一下歌词即可。离开歌词页或切到后台后恢复正常锁屏。 |
 
 ## 从源码构建
 
-构建机需要 Xcode 命令行工具和 CMake。首次在当前源码目录运行 `./Mac/setup-signing.command`。它会将已有的「LyricPhase Local Signing」身份保存为项目专用的加密 PKCS#12 文件；首次迁移时 macOS 可能要求确认一次。首次开发且没有该身份时，脚本会创建新证书。
+先在 Mac 上安装 Xcode 命令行工具和 CMake，然后在仓库根目录执行：
 
-项目签名文件位于 Git 忽略的 `.signing/identity/`。加密口令单独保存在当前用户的登录钥匙串里，条目名为 `com.local.grainplayer.signing-p12`。从已登录且登录钥匙串已解锁的会话构建时，脚本将口令通过管道交给项目使用的固定版本 rcodesign，最后由 macOS 验证签名。第一次构建会下载并校验该工具。
+```sh
+./Mac/setup-signing.command
+./build.command
+open build/LyricPhase.app
+```
 
-在项目根目录运行 `./build.command`，然后打开 `build/LyricPhase.app`。首次构建会下载并校验固定版本的 media-control 源码和 Python 3.13 运行时，后续构建复用本地缓存。
+签名初始化只需在当前源码目录执行一次。首次构建会下载并校验固定版本的 media-control 源码、Python 3.13 运行时和签名工具，后续构建复用本地缓存。
 
-运行 `./build.command --portable` 可生成包含 Apple 芯片和 Intel 两种架构的分发包 `build/LyricPhase-Mac.zip`。
-
-两种构建方式默认都使用同一个本地签名身份。首次从旧临时签名版本升级时，请在「隐私与安全性 → 辅助功能」中移除旧条目，再添加当前的 LyricPhase。之后，保留同一签名身份和应用标识符，macOS 即可在更新时识别已有授权。
-
-如果要换机器继续发布更新，可将 `.signing/identity/local.p12` 安全转移，在新机器的登录钥匙串导入该身份，再运行项目的签名初始化脚本。导入口令可在原机器的「钥匙串访问」中按上述条目名和 `identity/account` 的账号查找。在其他机器上自行生成的同名证书属于不同身份。团队分发仍可通过 `LYRICPHASE_SIGN_IDENTITY` 指定已有的 Developer ID Application 证书。
+若要制作同时支持 Apple 芯片和 Intel 的分发包，运行 `./build.command --portable`。产物位于 `build/LyricPhase-Mac.zip`。

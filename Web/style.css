@@ -6,7 +6,9 @@ body{
   background-image:radial-gradient(ellipse at 12% 46%,rgba(113,76,54,.45),rgba(74,54,41,.14) 55%,transparent 82%),url('/grain.png');
   display:flex;flex-direction:column;padding:12px 6% 18px;
 }
-header{display:flex;flex:none;align-items:center;justify-content:space-between;min-height:44px;font-size:14px;color:#b7b9ab;letter-spacing:.02em}
+header{position:relative;display:flex;flex:none;align-items:center;justify-content:space-between;min-height:44px;font-size:14px;color:#b7b9ab;letter-spacing:.02em}
+#localTime{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:21px;line-height:1.2;font-weight:500;font-variant-numeric:tabular-nums;letter-spacing:.025em;color:#d2d1c6}
+#localTime:not([hidden]) + #device{max-width:calc(50% - 6.5em)}
 .brand{display:flex;align-items:center;color:#eeeee5;font-weight:600}.signal{display:flex;height:19px;align-items:center;margin-right:9px}.signal b{display:block;width:3px;margin-right:2px;height:8px;background:#b7c79d}.signal b:nth-child(2){height:18px}.signal b:nth-child(3){height:13px}.signal b:nth-child(4){height:6px}
 #device{margin-left:auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 #settingsButton,#closeSettings{width:44px;height:44px;padding:11px;border:0;background:transparent;color:#c2c2b6;flex:none}
@@ -20,7 +22,8 @@ header{display:flex;flex:none;align-items:center;justify-content:space-between;m
 .settingsHeading h2{font-size:19px;margin:0}
 #closeSettings{font-size:26px;line-height:1;margin-right:-10px;padding:0}
 .settingRow{min-height:54px;cursor:pointer}
-#keepAwake{width:22px;height:22px;margin:0}
+.settingRow input{width:22px;height:22px;margin:0}
+.clockRow{border-top:1px solid #464b40;margin-top:15px}
 #awakeStatus{font-size:14px;line-height:1.5;color:#b7b9ab}
 #player{
   width:100%;max-width:1080px;min-height:0;flex:1 1 auto;margin:0 auto;

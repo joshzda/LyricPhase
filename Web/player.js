@@ -14,7 +14,22 @@
   var modeRevision = 0, modeWriting = false, modeReading = false, nextModeRead = 0, shownMode = '';
   var awake = null, awakeTried = false, pageActive = true;
   var awakeOption = el('keepAwake');
+  var clockOption = el('showClock'), localTime = el('localTime'), clockTimer;
   try { awakeOption.checked = localStorage.getItem('lyricphase.keepAwake') !== 'off'; } catch (ignore) {}
+  try { clockOption.checked = localStorage.getItem('lyricphase.showClock') === 'on'; } catch (ignore) {}
+
+  function updateClock() {
+    clearTimeout(clockTimer);
+    localTime.hidden = !clockOption.checked || el('settingsButton').hidden || !pageActive || document.hidden;
+    if (localTime.hidden) { return; }
+    var now = new Date();
+    localTime.textContent = ('0' + now.getHours()).slice(-2) + ':' + ('0' + now.getMinutes()).slice(-2);
+    clockTimer = setTimeout(updateClock, 60000 - now.getSeconds() * 1000 - now.getMilliseconds());
+  }
+  clockOption.onchange = function () {
+    try { localStorage.setItem('lyricphase.showClock', this.checked ? 'on' : 'off'); } catch (ignore) {}
+    updateClock();
+  };
 
   function awakeStatus(text) {
     el('awakeStatus').textContent = text || (awakeOption.checked ? '轻点歌词页即可启用常亮。' : '使用 iPad 的自动锁定时间。');
@@ -98,9 +113,11 @@
   el('settings').onclick = function (event) { if (event.target === this) { closeSettings(); } };
   el('settings').onkeydown = function (event) {
     if (event.keyCode === 27) { closeSettings(); }
-    if (event.keyCode === 9) {
+    var close = el('closeSettings');
+    if (event.keyCode === 9 && ((event.shiftKey && document.activeElement === close) ||
+        (!event.shiftKey && document.activeElement === clockOption))) {
       event.preventDefault();
-      (document.activeElement === awakeOption ? el('closeSettings') : awakeOption).focus();
+      (event.shiftKey ? clockOption : close).focus();
     }
   };
   awakeOption.onchange = function () {
@@ -132,7 +149,10 @@
   }
   function showPair(visible) {
     paired = !visible;
-    el('settingsButton').hidden = visible;
+    if (el('settingsButton').hidden !== visible) {
+      el('settingsButton').hidden = visible;
+      updateClock();
+    }
     if (visible) { stopAwake(); closeSettings(); awakeTried = false; }
     else if (!awakeTried) { startAwake(); }
     el('pair').hidden = !visible;
@@ -488,11 +508,13 @@
     closeVolume();
     clearDrag();
     pageActive = false; awakeTried = false;
+    updateClock();
     stopAwake(); closeSettings(); clearTimeout(pollTimer);
   }
   function resume() {
     nextModeRead = 0;
     pageActive = true;
+    updateClock();
     if (!awakeTried) { startAwake(); }
     refresh();
   }

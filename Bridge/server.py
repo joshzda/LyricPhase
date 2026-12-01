@@ -1,4 +1,5 @@
 import base64
+import errno
 import functools
 import hmac
 import json
@@ -250,10 +251,21 @@ if __name__ == '__main__':
     if not TOOL or not os.access(TOOL, os.X_OK):
         print('error 无法加载播放信息组件，请重新安装 LyricPhase', flush=True)
         sys.exit(1)
+    raw_port = os.environ.get('GRAIN_PORT', '8765')
+    if not re.fullmatch(r'[0-9]{1,5}', raw_port) or not 1 <= int(raw_port) <= 65535:
+        print('error 端口必须是 1 到 65535 之间的整数', flush=True)
+        sys.exit(1)
+    port = int(raw_port)
     try:
-        service = ThreadingHTTPServer(('', 8765), Handler)
+        service = ThreadingHTTPServer(('', port), Handler)
     except OSError as error:
-        print('error 无法监听 8765 端口：' + str(error), flush=True)
+        if error.errno == errno.EADDRINUSE:
+            reason = f'端口 {port} 已被占用'
+        elif error.errno == errno.EACCES:
+            reason = f'没有权限使用端口 {port}'
+        else:
+            reason = f'无法监听端口 {port}（{error.strerror}）'
+        print('error ' + reason, flush=True)
         sys.exit(1)
     print('ready', flush=True)
     service.serve_forever()

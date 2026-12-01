@@ -152,19 +152,12 @@ func addresses() -> [String] {
 private func menuBarIcon() -> NSImage {
     let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
         NSColor.black.set()
-        let strokes = NSBezierPath()
-        strokes.lineWidth = 2
-        strokes.lineCapStyle = .round
-        strokes.lineJoinStyle = .round
-        strokes.move(to: NSPoint(x: 2, y: 12))
-        strokes.line(to: NSPoint(x: 8, y: 12))
-        strokes.move(to: NSPoint(x: 2, y: 8))
-        strokes.line(to: NSPoint(x: 6, y: 8))
-        strokes.move(to: NSPoint(x: 12, y: 5))
-        strokes.line(to: NSPoint(x: 12, y: 15))
-        strokes.line(to: NSPoint(x: 16, y: 12))
-        strokes.stroke()
-        NSBezierPath(ovalIn: NSRect(x: 7, y: 2, width: 6, height: 5)).fill()
+        // 与歌词页 .signal 的柱宽、间距和高度一致。
+        let heights: [CGFloat] = [8, 18, 13, 6]
+        for (index, height) in heights.enumerated() {
+            let bar = NSRect(x: CGFloat(index * 5), y: (18 - height) / 2, width: 3, height: height)
+            NSBezierPath(rect: bar).fill()
+        }
         return true
     }
     image.isTemplate = true
@@ -174,9 +167,15 @@ private func menuBarIcon() -> NSImage {
 final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var item: NSStatusItem!
     var server: Process?
+    private var starting: Process?
+    private var copyFeedback: DispatchWorkItem?
+    private(set) var port: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "serverPort")
+        return (1...65535).contains(saved) ? saved : 8765
+    }()
     var status = "正在启动"
     let pin = String(format:"%06d",Int.random(in:0..<1000000))
-    var url: String { "http://" + ((SCDynamicStoreCopyLocalHostName(nil) as String?).map { $0 + ".local" } ?? addresses().first ?? "localhost") + ":8765/" }
+    var url: String { "http://" + ((SCDynamicStoreCopyLocalHostName(nil) as String?).map { $0 + ".local" } ?? addresses().first ?? "localhost") + ":\(port)/" }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -186,7 +185,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
-        start()
+        start(on: port)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -195,32 +194,107 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(withTitle:label, action:action, keyEquivalent:"").target = self
         }
         add(status)
-        if status == "遥控页已就绪" {
+        if server?.isRunning == true {
             add("配对码  " + pin)
-            add(url, #selector(copyURL))
-            for ip in addresses() { add("http://" + ip + ":8765/", #selector(copyAddress(_:))) }
+            var listed = Set<String>()
+            for address in [url] + addresses().map({ "http://\($0):\(port)/" }) where listed.insert(address).inserted {
+                let entry = menu.addItem(withTitle: "复制  " + address, action: #selector(copyAddress(_:)), keyEquivalent: "")
+                entry.target = self
+                entry.representedObject = address
+            }
             add("在本机打开", #selector(openPage))
         }
         menu.addItem(.separator())
-        if AXIsProcessTrusted() {
-            add("播放控制已授权")
-        } else {
+        add("设置…", #selector(settings))
+        if !AXIsProcessTrusted() {
             add("授权播放控制", #selector(authorize))
         }
         add("退出 LyricPhase", #selector(quit))
     }
 
+    @objc func settings() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "LyricPhase 设置"
+        if let url = Bundle.main.url(forResource: "LyricPhase", withExtension: "svg"),
+           let icon = NSImage(contentsOf: url) {
+            icon.size = NSSize(width: 64, height: 64)
+            alert.icon = icon
+        }
+        alert.informativeText = "默认端口为 8765。更改后，请在 iPad 上打开菜单中的新地址。"
+        let field = NSTextField(string: String(port))
+        field.widthAnchor.constraint(equalToConstant: 92).isActive = true
+        field.setAccessibilityLabel("局域网服务端口")
+        let permission: NSView
+        if AXIsProcessTrusted() {
+            permission = NSTextField(labelWithString: "已授权")
+        } else {
+            permission = NSButton(title: "授权播放控制…", target: self, action: #selector(authorize))
+        }
+        let grid = NSGridView(views: [
+            [NSTextField(labelWithString: "局域网端口"), field],
+            [NSTextField(labelWithString: "QQ 音乐播放控制"), permission]
+        ])
+        grid.columnSpacing = 16
+        grid.rowSpacing = 12
+        grid.xPlacement = .leading
+        grid.yPlacement = .center
+        grid.setFrameSize(grid.fittingSize)
+        alert.accessoryView = grid
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = field
+        while alert.runModal() == .alertFirstButtonReturn {
+            let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }),
+               let requested = Int(text), (1...65535).contains(requested) {
+                start(on: requested, notifyFailure: true)
+                return
+            }
+            alert.informativeText = "请输入 1 到 65535 之间的整数。"
+            field.selectText(nil)
+        }
+    }
+
     @objc func authorize() {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
     }
-    func copy(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text,forType:.string) }
-    @objc func copyURL() { copy(url) }
-    @objc func copyAddress(_ item: NSMenuItem) { copy(item.title) }
+    @objc func copyAddress(_ entry: NSMenuItem) {
+        guard let address = entry.representedObject as? String else { return }
+        let clipboard = NSPasteboard.general
+        clipboard.clearContents()
+        guard clipboard.setString(address, forType: .string) else {
+            let alert = NSAlert()
+            alert.messageText = "地址复制失败，请重试"
+            alert.runModal()
+            return
+        }
+        copyFeedback?.cancel()
+        let button = item.button
+        button?.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "地址已复制")
+        button?.toolTip = "地址已复制"
+        button?.setAccessibilityLabel("LyricPhase，地址已复制")
+        let restore = DispatchWorkItem {
+            button?.image = menuBarIcon()
+            button?.toolTip = "LyricPhase"
+            button?.setAccessibilityLabel("LyricPhase")
+        }
+        copyFeedback = restore
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: restore)
+    }
     @objc func openPage() { if let u = URL(string:url) { NSWorkspace.shared.open(u) } }
     @objc func quit() { NSApp.terminate(nil) }
-    func applicationWillTerminate(_ notification: Notification) { if server?.isRunning == true { server?.terminate() } }
+    func applicationWillTerminate(_ notification: Notification) {
+        for process in [starting, server].compactMap({ $0 }) where process.isRunning { process.terminate() }
+    }
 
-    func start() {
+    func start(on requested: Int, notifyFailure: Bool = false) {
+        if let pending = starting, pending.isRunning { pending.terminate() }
+        starting = nil
+        if server?.isRunning == true && requested == port {
+            status = "遥控页已就绪"
+            return
+        }
         guard let resources = Bundle.main.resourceURL else { return }
         let process = Process(), output = Pipe(), input = Pipe()
         let defaults = UserDefaults.standard
@@ -230,6 +304,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
         env["GRAIN_DEVICE"] = Host.current().localizedName ?? "Mac"
         env["GRAIN_PIN"] = pin
         env["GRAIN_TOKEN"] = token
+        env["GRAIN_PORT"] = String(requested)
         let runtime = resources.appendingPathComponent("Runtime")
         #if arch(arm64)
         let python = runtime.appendingPathComponent("python-arm64/bin/python3.13")
@@ -243,16 +318,37 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
         process.arguments = ["-EsBu", resources.appendingPathComponent("Bridge/server.py").path]
         process.standardInput = input
         process.standardOutput = output
-        process.terminationHandler = { _ in DispatchQueue.main.async {
-            if !self.status.hasPrefix("无法") { self.status = "遥控服务已停止，请重新打开 LyricPhase" }
-        } }
-        do { try process.run() } catch { status = "无法启动内置服务，请重新安装 LyricPhase"; return }
-        server = process
+        func failed(_ reason: String) {
+            guard self.starting === process else { return }
+            self.starting = nil
+            self.status = self.server?.isRunning == true ? "遥控页已就绪" : reason
+            if notifyFailure {
+                let alert = NSAlert()
+                alert.messageText = reason
+                alert.informativeText = self.server?.isRunning == true
+                    ? "当前服务继续使用端口 \(self.port)。请在设置中选择其他端口。"
+                    : "请在设置中选择其他端口后重试。"
+                alert.runModal()
+            }
+        }
+        starting = process
+        status = server?.isRunning == true ? "正在切换到端口 \(requested)" : "正在启动端口 \(requested)"
+        do { try process.run() } catch { failed("无法启动内置服务"); return }
         DispatchQueue.global().async {
             var buffer = Data()
             while true {
                 let chunk = output.fileHandleForReading.availableData
-                if chunk.isEmpty { break }
+                if chunk.isEmpty {
+                    DispatchQueue.main.async {
+                        if self.server === process {
+                            self.server = nil
+                            self.status = "遥控服务已停止，可在设置中重新启动"
+                        } else {
+                            failed("端口 \(requested) 上的遥控服务未能启动")
+                        }
+                    }
+                    break
+                }
                 buffer.append(chunk)
                 while let end = buffer.firstIndex(of:10) {
                     let line = String(decoding:buffer[..<end],as:UTF8.self)
@@ -261,8 +357,19 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if parts.first == "command", parts.count == 3 {
                         let result = press(parts[2])
                         try? input.fileHandleForWriting.write(contentsOf:Data((parts[1]+" "+result+"\n").utf8))
-                    } else if line == "ready" || line.hasPrefix("error ") {
-                        DispatchQueue.main.async { self.status = line == "ready" ? "遥控页已就绪" : String(line.dropFirst(6)) }
+                    } else if line == "ready" {
+                        DispatchQueue.main.async {
+                            guard self.starting === process, process.isRunning else { return }
+                            let old = self.server
+                            self.server = process
+                            self.starting = nil
+                            self.port = requested
+                            defaults.set(requested, forKey: "serverPort")
+                            self.status = "遥控页已就绪"
+                            if let old = old, old.isRunning { old.terminate() }
+                        }
+                    } else if line.hasPrefix("error ") {
+                        DispatchQueue.main.async { failed(String(line.dropFirst(6))) }
                     }
                 }
             }

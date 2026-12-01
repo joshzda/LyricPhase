@@ -29,6 +29,7 @@ else
     swiftc -O -module-cache-path "$cache" Mac/main.swift -o "$binary"
 fi
 cp Mac/Info.plist "$app/Contents/"
+cp Mac/LyricPhase.icns Mac/LyricPhase.svg "$app/Contents/Resources/"
 cp Web/* "$app/Contents/Resources/Web/"
 cp Bridge/*.py "$app/Contents/Resources/Bridge/"
 if [ "${1:-}" = "--portable" ]; then
