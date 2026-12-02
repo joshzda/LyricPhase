@@ -94,7 +94,31 @@ private func playbackMode(in menu: AXUIElement, advance: Bool) -> String {
     return choices[next].0
 }
 
+private func playQueueSong(_ id: Int64, in app: NSRunningApplication) -> String {
+    guard !app.isTerminated, let bundle = app.bundleURL,
+          let url = URL(string: "qqmusicmac://cmd_count==1&&cmd_0==playsong&&id_0==\(id)")
+    else { return "QQ 音乐暂时无法接收静默点歌指令" }
+
+    // 只把播放链接交给已运行的 QQ 音乐，后台服务会核对实际播放结果。
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.activates = false
+    configuration.addsToRecentItems = false
+    configuration.promptsUserIfNeeded = false
+    let pid = app.processIdentifier
+    let delivered = DispatchSemaphore(value: 0)
+    NSWorkspace.shared.open([url], withApplicationAt: bundle, configuration: configuration) { target, error in
+        if error == nil && target?.processIdentifier == pid { delivered.signal() }
+    }
+    return delivered.wait(timeout: .now() + 2) == .success ? "ok" : "QQ 音乐未接收静默点歌指令"
+}
+
 func press(_ command: String) -> String {
+    if command.hasPrefix("queue-play ") {
+        guard let songID = Int64(command.dropFirst(11)), songID > 0 else { return "歌曲编号无效" }
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: qqID).first
+        else { return "请先在 Mac 打开 QQ 音乐" }
+        return playQueueSong(songID, in: app)
+    }
     guard AXIsProcessTrusted() else { return "在 Mac 菜单中点击「授权播放控制」" }
     guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: qqID).first else { return "请先在 Mac 打开 QQ 音乐" }
     var action = command
