@@ -3,6 +3,7 @@ import functools
 import hashlib
 import html
 import json
+import math
 import os
 import plistlib
 import re
@@ -12,6 +13,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from typing import NamedTuple
 
 BUNDLE = 'com.tencent.QQMusicMac'
 QUEUE = Path.home() / 'Library/Containers' / BUNDLE / 'Data/Library/Application Support/QQMusicMac/iTemp/PlayingList.archive'
@@ -37,33 +39,90 @@ def track_key(record, mid):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()[:32]
 
 
+class Song(NamedTuple):
+    title: str
+    duration: float
+    artist: str
+    album: str
+    mid: str
+    album_mid: str
+    song_id: int
+
+
+class QueueArchive(NamedTuple):
+    songs: tuple
+    tracks: tuple
+    index: int
+    revision: str
+
+
 @functools.lru_cache(maxsize=1)
 def read_queue(revision):
-    objects = plistlib.loads(QUEUE.read_bytes())['$objects']
+    archive = plistlib.loads(QUEUE.read_bytes())
+    objects = archive['$objects']
 
     def value(v):
         return objects[v.data] if isinstance(v, plistlib.UID) else v
 
-    tracks = []
-    for item in objects:
+    def string(v):
+        decoded = value(v)
+        return decoded if isinstance(decoded, str) else ''
+
+    def song(item):
+        item = value(item)
         if not isinstance(item, dict) or 'song_Mid' not in item:
-            continue
+            return None
         singer = value(item.get('singerInfo'))
         album = value(item.get('albumInfo'))
-        tracks.append((value(item.get('songName')), value(item.get('song_Duration')),
-                       value(singer.get('name')) if isinstance(singer, dict) else '',
-                       value(album.get('name')) if isinstance(album, dict) else '',
-                       value(item['song_Mid']), value(album.get('albumMid')) if isinstance(album, dict) else ''))
-    return tracks
+        duration = value(item.get('song_Duration'))
+        if type(duration) not in (float, int) or not math.isfinite(duration) or duration < 0:
+            duration = 0
+        song_id = value(item.get('songId'))
+        if type(song_id) is not int or not 0 < song_id < 2**63:
+            song_id = 0
+        return Song(string(item.get('songName')), duration,
+                    string(singer.get('name')) if isinstance(singer, dict) else '',
+                    string(album.get('name')) if isinstance(album, dict) else '',
+                    string(item['song_Mid']), string(album.get('albumMid')) if isinstance(album, dict) else '', song_id)
+
+    top = archive.get('$top', {})
+    playlist = value(top.get('PlayingList'))
+    ordered = value(playlist.get('ListData')) if isinstance(playlist, dict) else None
+    refs = ordered.get('NS.objects', ()) if isinstance(ordered, dict) else ()
+    tracks = tuple(song(ref) for ref in refs)
+    songs = tuple(item for item in (song(entry) for entry in objects) if item is not None)
+    index = value(top.get('LastPlayingIndex'))
+    digest = hashlib.sha256(json.dumps(tracks).encode()).hexdigest()[:32]
+    return QueueArchive(songs, tracks, index if type(index) is int else -1, digest)
+
+
+def queue_snapshot():
+    return read_queue(QUEUE.stat().st_mtime_ns)
+
+
+def queue_index(queue, state):
+    if not state['key']:
+        return -1
+
+    def matches(track):
+        if not track or track.title != state['title']:
+            return False
+        if state['mid']:
+            return track.mid == state['mid']
+        return (not state['artist'] or track.artist == state['artist']) and abs(track.duration - state['duration']) < 2
+
+    if 0 <= queue.index < len(queue.tracks) and matches(queue.tracks[queue.index]):
+        return queue.index
+    candidates = [i for i, track in enumerate(queue.tracks) if matches(track)]
+    return candidates[0] if len(candidates) == 1 else -1
 
 
 def match_song(record):
     try:
-        tracks = read_queue(QUEUE.stat().st_mtime_ns)
-        matches = [(artist, album, mid, artwork) for title, duration, artist, album, mid, artwork in tracks
-                   if title == record.get('title') and isinstance(duration,(float,int))
-                   and abs(duration - (record.get('duration') or 0)) < 2
-                   and isinstance(mid,str) and re.fullmatch('[a-zA-Z0-9]+', mid)]
+        tracks = queue_snapshot().songs
+        matches = [(song.artist, song.album, song.mid, song.album_mid) for song in tracks
+                   if song.title == record.get('title') and abs(song.duration - (record.get('duration') or 0)) < 2
+                   and re.fullmatch('[a-zA-Z0-9]+', song.mid)]
         for index, field in enumerate(('artist','album')):
             exact = [m for m in matches if m[index] == record.get(field)]
             if exact:

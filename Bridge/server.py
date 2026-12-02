@@ -3,6 +3,7 @@ import errno
 import functools
 import hmac
 import json
+import math
 import os
 import secrets
 import select
@@ -15,9 +16,9 @@ import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from music import Player, lyrics, match_song, read_media, track_key
+from music import Player, lyrics, match_song, queue_index, queue_snapshot, read_media, track_key
 
 WEB = Path(__file__).resolve().parent.parent / 'Web'
 DEVICE = os.environ['GRAIN_DEVICE']
@@ -123,7 +124,8 @@ class Handler(BaseHTTPRequestHandler):
             return False
 
     def do_GET(self):
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         if path == '/awake.mp4':
             return self.send_awake_video()
         assets = {'/':('index.html','text/html; charset=utf-8'), '/player.js':('player.js','application/javascript'),
@@ -137,9 +139,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.volume()
         if path == '/api/mode':
             return self.playback_mode()
+        if path == '/api/queue':
+            return self.queue(parse_qs(url.query).get('revision', [''])[0])
         try:
             state = player.state()
             if path == '/api/state':
+                if parse_qs(url.query).get('queue') == ['1']:
+                    try:
+                        queue = queue_snapshot()
+                        state['queue'] = {'revision':queue.revision, 'current':queue_index(queue, state)}
+                    except (OSError, ValueError, IndexError, KeyError, TypeError):
+                        pass
                 return self.reply(200, dict(state, device=DEVICE))
             if state['key'] and path == '/art/' + state['key']:
                 kind, data = cover(state['key'], state['albumMid'])
@@ -151,6 +161,66 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {})
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return self.reply(503, {'error':'暂时无法读取 QQ 音乐'})
+
+    def queue(self, revision):
+        try:
+            queue = queue_snapshot()
+            state = player.state()
+        except FileNotFoundError:
+            return self.reply(200, {'revision':'', 'current':-1, 'tracks':[]})
+        except (OSError, ValueError, IndexError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+            return self.reply(503, {'error':'暂时无法读取 QQ 音乐播放列表'})
+        result = {'revision':queue.revision, 'current':queue_index(queue, state)}
+        if queue.revision != revision:
+            result['tracks'] = [dict(title=song.title, artist=song.artist, duration=song.duration)
+                                if song and song.title else None for song in queue.tracks]
+        return self.reply(200, result)
+
+    def play_queue(self):
+        length = self.headers.get('Content-Length', '')
+        if not re.fullmatch(r'[0-9]{1,3}', length) or not 1 <= int(length) <= 128:
+            return self.reply(400, {'error':'曲目位置无效'})
+        try:
+            payload = json.loads(self.rfile.read(int(length)))
+            revision, index = payload['revision'], payload['index']
+            if (not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{32}', revision)
+                    or type(index) is not int or index < 0):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            return self.reply(400, {'error':'曲目位置无效'})
+        with control_lock:
+            try:
+                queue = queue_snapshot()
+            except (OSError, ValueError, IndexError, KeyError, TypeError):
+                return self.reply(503, {'error':'暂时无法读取 QQ 音乐播放列表'})
+            if revision != queue.revision:
+                return self.reply(409, {'error':'播放列表已更新，请重新选歌'})
+            if index >= len(queue.tracks) or not queue.tracks[index] or not queue.tracks[index].title:
+                return self.reply(400, {'error':'曲目位置无效'})
+            track = queue.tracks[index]
+            if not track.song_id:
+                return self.reply(409, {'error':'这首歌缺少 QQ 音乐歌曲编号，无法静默点播'})
+            # QQ 音乐按歌曲编号选择队列里第一次出现的位置。
+            if any(song and song.song_id == track.song_id for song in queue.tracks[:index]):
+                return self.reply(409, {'error':'这首歌在队列中重复，无法静默切到这一行'})
+            result = press(f'queue-play {track.song_id}')
+            if result == 'ok':
+                deadline = time.monotonic() + 5
+                result = 'QQ 音乐未确认播放这首歌'
+                while time.monotonic() < deadline:
+                    try:
+                        current = queue_snapshot()
+                        state = player.state(fresh=True)
+                    except (OSError, ValueError, IndexError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+                        break
+                    if current.revision != revision:
+                        result = '播放列表已更新，请重新选歌'
+                        break
+                    if state['playing'] and queue_index(current, state) == index:
+                        result = 'ok'
+                        break
+                    time.sleep(0.10)
+        return self.reply(200 if result == 'ok' else 409, {'error':'' if result == 'ok' else result})
 
     def playback_mode(self, advance=False):
         with control_lock:
@@ -189,8 +259,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             payload = json.loads(self.rfile.read(int(length)))
             key, seconds = payload['key'], payload['position']
+            play = payload.get('play', False)
             if (not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{32}', key)
-                    or type(seconds) is not int or seconds < 0):
+                    or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0
+                    or type(play) is not bool):
                 raise ValueError
         except (ValueError, KeyError, TypeError):
             return self.reply(400, {'error':'进度无效'})
@@ -205,6 +277,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(409, {'error':'当前歌曲无法跳到该位置'})
             result = press('seek ' + str(seconds))
             if result == 'ok':
+                if play and not state['playing']:
+                    result = press('play')
                 player.did_seek(key, seconds)
         return self.reply(200 if result == 'ok' else 409, {'error':'' if result == 'ok' else result})
 
@@ -231,6 +305,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {})
         if self.path == '/api/control/seek':
             return self.seek()
+        if self.path == '/api/control/queue':
+            return self.play_queue()
         if self.path == '/api/control/volume':
             return self.volume(setting=True)
         if self.path == '/api/control/mode':

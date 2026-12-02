@@ -38,35 +38,56 @@ header{position:relative;display:flex;flex:none;align-items:center;justify-conte
 h1,p{margin:0}
 .metadata h1{font-size:28px;line-height:1.25;font-weight:600;overflow-wrap:break-word}
 .metadata p{margin-top:5px;color:#b9b6aa;font-size:17px;line-height:1.4}
-.reading{margin-top:32px}
+.reading{position:relative;margin-top:32px}
+.reading.seekable{touch-action:none;-webkit-user-select:none;user-select:none;cursor:ns-resize}
+.reading.browsing .liveLyrics{visibility:hidden}
+#lyricPreview,.lyricWindow{position:absolute;top:0;right:0;bottom:0;left:0}
+.lyricWindow{left:64px;right:64px;overflow:hidden}
+#lyricList{position:relative}
+.lyricChoice{min-height:42px;padding:8px 0;font-size:19px;line-height:1.4;color:#aca99e}
+.lyricChoice.selected{color:#ffd398}
+#lyricTime,#lyricPlay{position:absolute;top:50%;transform:translateY(-50%);color:#ffd398}
+#lyricTime{left:0;font:600 14px/20px Menlo,monospace;white-space:nowrap}
+#lyricPlay{
+  right:0;width:44px;height:44px;padding:0;-webkit-appearance:none;
+  border:1px solid #8b7457;border-radius:22px;background:#332c24;
+}
+#lyricPlay:before{
+  content:"";position:absolute;top:50%;left:50%;transform:translate(-40%,-50%);
+  border-top:7px solid transparent;border-bottom:7px solid transparent;border-left:11px solid currentColor;
+}
 .line{overflow-wrap:break-word;line-height:1.45}
 .before,.after{font-size:22px;color:#aca99e;min-height:1.45em}
 .current{font-size:34px;font-weight:600;letter-spacing:-.025em;margin:12px 0;color:#fff7e7}
 .change{animation:ink .16s ease-out}@keyframes ink{from{opacity:.68}to{opacity:1}}
 
-#transport{flex:none;display:flex;flex-direction:column;align-items:center;padding:10px 0 0}
-.buttons{display:flex;align-items:center;width:100%;max-width:495px}
+#transport{position:relative;flex:none;display:flex;flex-direction:column;align-items:center;padding:10px 0 0}
+.buttons{display:flex;align-items:center;width:100%;max-width:460px}
 .buttons>div{position:relative;flex:1;min-width:0}
-.time{width:80%;max-width:580px}
+/* 进度条两侧等宽留白，右侧容纳独立的播放列表入口。 */
+.progressRow{position:relative;display:flex;justify-content:center;width:100%;padding:0 72px}
+.time{width:100%;max-width:580px}
 button,input{font:inherit}
 button{cursor:pointer;-webkit-tap-highlight-color:transparent}
 button:active{opacity:.7}
 svg{display:block;width:100%;height:100%;fill:currentColor}
-.buttons button{
-  position:relative;display:block;-webkit-appearance:none;width:68px;max-width:100%;height:60px;margin:0 auto;
-  border:0;border-radius:30px;background:transparent;color:#f3eee5;padding:0;
+.buttons button,#queueButton{
+  position:relative;display:block;-webkit-appearance:none;width:76px;max-width:100%;height:72px;margin:0 auto;
+  border:0;border-radius:36px;background:transparent;color:#f3eee5;padding:0;
 }
 /* iOS 10 Safari 的原生按钮无法可靠地用 flex 居中 SVG。 */
-.buttons svg{position:absolute;top:0;right:0;bottom:0;left:0;margin:auto;width:32px;height:32px;pointer-events:none}
+.buttons svg,#queueButton svg{position:absolute;top:0;right:0;bottom:0;left:0;margin:auto;width:42px;max-width:100%;height:42px;pointer-events:none}
 .buttons .primary{
-  width:86px;height:64px;border-radius:32px;background:#f3b873;color:#30251b;
+  width:92px;background:#f3b873;color:#30251b;
   box-shadow:0 3px 10px rgba(0,0,0,.2);
 }
-.buttons .primary svg{width:35px;height:35px}
-.buttons button:enabled:active{background:#504a40;opacity:1}
+.buttons button:enabled:active,#queueButton:enabled:active{background:#504a40;opacity:1}
 .buttons .primary:enabled:active{background:#dba066}
-.buttons button:disabled{opacity:.4}
-#volumeButton[aria-expanded=true]{color:#f3b873}
+.buttons button:disabled,#queueButton:disabled{opacity:.4}
+#queueButton{position:absolute;top:0;right:0;width:56px;height:48px;margin:0}
+#queueButton svg{width:36px;height:36px}
+#modeButton,#volumeButton,#queueButton{color:#d5ccbf}
+#volumeButton[aria-expanded=true],#queueButton[aria-expanded=true]{color:#f3b873}
 #volumePanel{position:absolute;z-index:1;bottom:100%;left:50%;width:62px;margin:0 0 8px -31px;padding:8px 5px 11px;border-radius:16px;background:#373832;color:#fff7e7;text-align:center;box-shadow:0 6px 24px rgba(0,0,0,.4)}
 #volumePanel:after{content:"";position:absolute;bottom:-6px;left:50%;margin-left:-6px;width:12px;height:12px;transform:rotate(45deg);background:#373832}
 .volumeTrack{position:relative;height:144px}
@@ -75,8 +96,40 @@ svg{display:block;width:100%;height:100%;fill:currentColor}
 #volumeFill:before{content:"";position:absolute;top:-8px;left:50%;margin-left:-8px;width:16px;height:16px;border-radius:50%;background:#ffd398}
 #volumeRange{position:absolute;width:144px;height:48px;left:50%;top:50%;margin:-24px 0 0 -72px;transform:rotate(-90deg);opacity:0;touch-action:none;cursor:pointer}
 #volumeValue{font:14px/20px Menlo,monospace}
+#queuePanel{
+  position:absolute;z-index:1;bottom:100%;right:0;width:300px;max-width:100%;padding:6px 8px 8px;
+  border:1px solid #515046;border-radius:14px;background:#282922;box-shadow:0 14px 43px rgba(0,0,0,.46);
+}
+.queueHeading{display:flex;align-items:center;justify-content:space-between;padding-left:12px;border-bottom:1px solid #44443a}
+.queueHeading h2{margin:0;font-size:17px;font-weight:600}
+#queueCount{margin-left:5px;font-size:12px;font-weight:400;color:#b8b4a8}
+#closeQueue{width:44px;height:44px;flex:none;padding:0;border:0;background:transparent;color:#c4c0b5;font-size:23px}
+#queueStatus{padding:12px;color:#c6c1b6;font-size:14px}
+#queueTracks{position:relative;margin:0;padding:6px 0 0;max-height:46vh;overflow-y:auto;-webkit-overflow-scrolling:touch;list-style:none}
+#queueTracks:empty{padding:0}
+.queueTrack{
+  width:100%;min-height:48px;padding:5px 12px;border:0;border-radius:8px;
+  background:transparent;color:#f1efe7;text-align:left;-webkit-appearance:none;
+}
+.queueTrack>span{display:inline-block;vertical-align:middle}
+.queueTrack[aria-current=true],.queueTrack:enabled:active{background:#44392e;color:#ffd398}
+.queueTrack.busy,.queueTrack:disabled{opacity:.55}
+.queueOrder,.queueLength{color:#c6c1b6;font:12px/1 Menlo,monospace}
+.queueOrder{position:relative;width:42px;text-align:center}
+.queueTrack[aria-current=true] .queueOrder{color:transparent}
+.queueTrack[aria-current=true] .queueOrder:after{
+  content:"";position:absolute;left:50%;top:50%;width:12px;height:10px;transform:translate(-50%,-50%);
+  background:linear-gradient(#f3b873,#f3b873) left center / 2px 6px no-repeat,
+             linear-gradient(#f3b873,#f3b873) center center / 2px 10px no-repeat,
+             linear-gradient(#f3b873,#f3b873) right center / 2px 8px no-repeat;
+}
+.queueText{width:calc(100% - 102px);padding:0 7px}
+.queueText strong,.queueText small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.queueText strong{font-size:15px;font-weight:600}
+.queueText small{color:#b8b4a8;font-size:12px;line-height:1.45}
+.queueLength{width:60px;text-align:right}
 .time{display:flex;align-items:center;color:#d0cabe;font:14px/20px Menlo,monospace}
-.time span{min-width:4ch;text-align:right}
+.time span{flex:0 0 5ch;min-width:0;text-align:right;white-space:nowrap}
 .time span:last-child{text-align:left}
 .seek{position:relative;flex:1;height:48px;min-width:0;margin:0 4px;-webkit-user-select:none;user-select:none}
 .seek input{position:absolute;top:0;left:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;touch-action:none}
@@ -101,7 +154,9 @@ svg{display:block;width:100%;height:100%;fill:currentColor}
   .details{flex:0 1 auto;width:100%;margin:22px 0 0;text-align:center}
   .metadata h1{font-size:25px}
   .reading{margin-top:26px}
-  .time{width:90%}
+}
+@media(min-width:880px){
+  #queuePanel{width:336px}
 }
 @media(max-height:580px) and (orientation:landscape){
   body{padding-top:4px;padding-bottom:8px}
@@ -109,15 +164,19 @@ svg{display:block;width:100%;height:100%;fill:currentColor}
   .reading{margin-top:12px}
   .metadata h1{font-size:22px}
   .before,.after{font-size:18px}.current{font-size:26px;margin:6px 0}
-  #transport{padding-top:4px}.time{margin-top:5px}
+  #transport{padding-top:4px}.progressRow{margin-top:5px}
 }
 @media(max-width:550px){
   body{padding-left:5%;padding-right:5%}
   .current{font-size:27px}.before,.after{font-size:18px}
-  .time{width:100%}
+  .progressRow{padding:0 56px}
+  #queueButton{width:48px}
+  .buttons button{height:60px}
+  .buttons svg{width:36px;height:36px}
 }
 @media(max-width:420px){
   .buttons button{width:48px}
   .buttons .primary{width:72px}
+  .buttons svg,#queueButton svg{width:32px;height:32px}
   #volumePanel{left:auto;right:0;margin-left:0}
 }

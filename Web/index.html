@@ -23,8 +23,15 @@
   <div class="sleeve"><div class="record"></div><img id="cover" alt="" hidden></div>
   <div class="details">
     <div class="metadata"><h1 id="title">LyricPhase</h1><p id="artist"></p></div>
-    <section class="reading" aria-label="同步歌词">
-      <div id="before" class="line before"></div><div id="current" class="line current">正在连接</div><div id="after" class="line after"></div>
+    <section id="reading" class="reading" aria-label="同步歌词">
+      <div class="liveLyrics">
+        <div id="before" class="line before"></div><div id="current" class="line current">正在连接</div><div id="after" class="line after"></div>
+      </div>
+      <div id="lyricPreview" hidden>
+        <span id="lyricTime"></span>
+        <div class="lyricWindow" aria-hidden="true"><div id="lyricList"></div></div>
+        <button id="lyricPlay" type="button" aria-label="从此句播放"></button>
+      </div>
     </section>
   </div>
 </main>
@@ -32,20 +39,37 @@
   <div class="buttons">
     <div><button id="modeButton" type="button" aria-label="切换播放模式" disabled>
       <svg viewBox="0 0 32 32" aria-hidden="true">
-        <path id="modeLoop" d="M2.5 17v-2.5A9 9 0 0 1 11.5 5.5H20V2l8 6-8 6v-4h-8.5A4.5 4.5 0 0 0 7 14.5V17zM29.5 15v2.5a9 9 0 0 1-9 9H12V30l-8-6 8-6v4h8.5a4.5 4.5 0 0 0 4.5-4.5V15z"/>
-        <path id="modeSingle" d="m13 14 3-2h2v8h-2.7v-5.3L14 16z" display="none"/>
-        <g id="modeShuffle" display="none">
-          <path d="M2.5 8.5H6c7 0 12 15 18 15M2.5 23.5H6c2.5 0 5-3 7-5.8M18.7 12.5c2-2.5 3.4-4 5.3-4" stroke="currentColor" stroke-width="4" fill="none"/>
-          <path d="M22 2.5l8 6-8 6zM22 17.5l8 6-8 6z"/>
+        <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path id="modeLoop" d="M15.6 7h-6A4.6 4.6 0 0 0 5 11.6v8.8A4.6 4.6 0 0 0 9.6 25h2.6M13 4.7 15.6 7 13 9.3M16.4 25h6a4.6 4.6 0 0 0 4.6-4.6v-8.8A4.6 4.6 0 0 0 22.4 7h-2.6M19 22.7 16.4 25l2.6 2.3"/>
+          <path id="modeSingle" d="m14.2 14.4 2.4-1.7v6.6" display="none"/>
+          <path id="modeShuffle" d="M5 8h3.1c6 0 8 16 14.8 16H26M5 24h3.1c2.3 0 4-2 5.6-4.8m4.6-6.5C19.8 10 21.2 8 23 8h3m-3-3 3 3-3 3m0 10 3 3-3 3" display="none"/>
         </g>
       </svg>
     </button></div>
-    <div><button id="previous" aria-label="上一首" disabled><svg viewBox="4 4 24 24" aria-hidden="true"><path d="M7 7h3v18H7zM25 7L11 16l14 9z"/></svg></button></div>
-    <div><button id="toggle" class="primary" aria-label="播放" disabled><svg viewBox="0 0 32 32" aria-hidden="true"><path id="toggleShape" d="M10 6l16 10-16 10z"/></svg></button></div>
-    <div><button id="next" aria-label="下一首" disabled><svg viewBox="4 4 24 24" aria-hidden="true"><path d="M22 7h3v18h-3zM7 7l14 9-14 9z"/></svg></button></div>
+    <div><button id="previous" type="button" aria-label="上一首" disabled>
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <path d="M22.6 8.7 11.4 16l11.2 7.3ZM8 9.5v13" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button></div>
+    <div><button id="toggle" type="button" class="primary" aria-label="播放" disabled>
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <path id="playShape" d="M11.2 8.3 24 16l-12.8 7.7Z" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/>
+        <g id="pauseShape" display="none">
+          <rect x="9.5" y="7.5" width="4.4" height="17" rx="1.4"/>
+          <rect x="18.1" y="7.5" width="4.4" height="17" rx="1.4"/>
+        </g>
+      </svg>
+    </button></div>
+    <div><button id="next" type="button" aria-label="下一首" disabled>
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <path d="M9.4 8.7 20.6 16 9.4 23.3ZM24 9.5v13" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button></div>
     <div id="volumeControl">
       <button id="volumeButton" type="button" aria-label="QQ 音乐音量" aria-expanded="false" aria-controls="volumePanel" disabled>
-        <svg viewBox="4 4 24 24" aria-hidden="true"><path d="M6 11.5h4.5l7-5.5v20l-7-5.5H6zM20.75 8a9.5 9.5 0 0 1 0 16l-1.5-2.5a6.5 6.5 0 0 0 0-11z"/></svg>
+        <svg viewBox="0 0 32 32" aria-hidden="true">
+          <path d="m6 11.5 8.8-4.6a2.5 2.5 0 0 1 3.7 2.2v13.8a2.5 2.5 0 0 1-3.7 2.2L6 20.5a2.5 2.5 0 0 1-1.3-2.2v-4.6A2.5 2.5 0 0 1 6 11.5Zm16.7-.9a6.2 6.2 0 0 1 0 10.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
       </button>
       <div id="volumePanel" role="group" aria-label="QQ 音乐音量" hidden>
         <div class="volumeTrack">
@@ -56,13 +80,29 @@
       </div>
     </div>
   </div>
-  <div class="time"><span id="elapsed">0:00</span>
-    <div class="seek">
-      <div class="rail" aria-hidden="true"><i id="progress"></i><b id="thumb"><output id="preview" hidden></output></b></div>
-      <input id="seek" type="range" min="0" max="1" step="1" value="0" aria-label="播放进度" disabled>
+  <div class="progressRow">
+    <div class="time"><span id="elapsed">0:00</span>
+      <div class="seek">
+        <div class="rail" aria-hidden="true"><i id="progress"></i><b id="thumb"><output id="preview" hidden></output></b></div>
+        <input id="seek" type="range" min="0" max="1" step="1" value="0" aria-label="播放进度" disabled>
+      </div>
+      <span id="duration">0:00</span>
     </div>
-    <span id="duration">0:00</span>
+    <button id="queueButton" type="button" aria-label="播放列表" aria-expanded="false" aria-controls="queuePanel" disabled>
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <path d="M5.5 8h21M5.5 15.5h21M5.5 23h10.7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <path d="M21 19.8v6.4l5.6-3.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+      </svg>
+    </button>
   </div>
+  <section id="queuePanel" aria-labelledby="queueTitle" hidden>
+    <div class="queueHeading">
+      <h2 id="queueTitle">播放列表 <span id="queueCount"></span></h2>
+      <button id="closeQueue" type="button" aria-label="关闭播放列表">×</button>
+    </div>
+    <p id="queueStatus" role="status" hidden></p>
+    <ol id="queueTracks"></ol>
+  </section>
 </footer>
 <section id="pair" hidden><form id="pairForm">
   <h1>连接这台 Mac</h1><p>点开 Mac 菜单栏中由四根高低不同的竖线组成的 LyricPhase 图标，在这里输入六位配对码。</p>
