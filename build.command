@@ -22,11 +22,11 @@ app="$temp/LyricPhase.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Web" "$app/Contents/Resources/Bridge"
 binary="$app/Contents/MacOS/LyricPhase"
 if [ "${1:-}" = "--portable" ]; then
-    swiftc -O -target arm64-apple-macos12.0 -module-cache-path "$cache" Mac/main.swift -o "$temp/arm64"
-    swiftc -O -target x86_64-apple-macos14.0 -module-cache-path "$cache" Mac/main.swift -o "$temp/x86_64"
+    swiftc -O -target arm64-apple-macos12.0 -module-cache-path "$cache" Mac/*.swift -o "$temp/arm64"
+    swiftc -O -target x86_64-apple-macos14.0 -module-cache-path "$cache" Mac/*.swift -o "$temp/x86_64"
     lipo -create "$temp/arm64" "$temp/x86_64" -output "$binary"
 else
-    swiftc -O -module-cache-path "$cache" Mac/main.swift -o "$binary"
+    swiftc -O -module-cache-path "$cache" Mac/*.swift -o "$binary"
 fi
 cp Mac/Info.plist "$app/Contents/"
 cp Mac/LyricPhase.icns Mac/LyricPhase.svg "$app/Contents/Resources/"

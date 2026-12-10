@@ -1,15 +1,16 @@
 import base64
+import binascii
 import errno
 import functools
 import hmac
 import json
 import math
 import os
+import plistlib
 import secrets
 import select
 import re
 import subprocess
-import urllib.request
 import sys
 import threading
 import time
@@ -18,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from music import Player, lyrics, match_song, queue_index, queue_snapshot, read_media, track_key
+from music import MUSIC, Player, lyrics, queue_index, track_key
 
 WEB = Path(__file__).resolve().parent.parent / 'Web'
 DEVICE = os.environ['GRAIN_DEVICE']
@@ -26,34 +27,81 @@ PIN = os.environ.pop('GRAIN_PIN')
 TOKEN = os.environ.pop('GRAIN_TOKEN')
 player = Player()
 control_lock = threading.Lock()
+ipc_lock = threading.Lock()
+ipc_buffer = bytearray()
 pair_lock = threading.Lock()
 failures = {}
 
 
-def press(action):
-    request_id = secrets.token_hex(8)
-    print('command', request_id, action, flush=True)
-    deadline = time.monotonic() + 6
-    while time.monotonic() < deadline:
-        ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.monotonic()))
-        if not ready:
-            break
-        parts = sys.stdin.readline().strip().split(' ', 1)
-        if len(parts) == 2 and parts[0] == request_id:
-            return parts[1]
+def ask_mac(action):
+    with ipc_lock:
+        request_id = secrets.token_hex(8)
+        print('command', request_id, action, flush=True)
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            if b'\n' in ipc_buffer:
+                end = ipc_buffer.index(b'\n')
+                line = bytes(ipc_buffer[:end]).decode()
+                del ipc_buffer[:end + 1]
+                parts = line.split(' ', 1)
+                if len(parts) == 2 and parts[0] == request_id:
+                    return parts[1]
+                continue
+            ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.monotonic()))
+            if not ready or not (chunk := os.read(sys.stdin.fileno(), 4096)):
+                break
+            ipc_buffer.extend(chunk)
     return 'Mac 控制超时'
 
 
+def target():
+    generation, _, platform = ask_mac('target').partition(' ')
+    if not re.fullmatch(r'[0-9a-f-]{36}', generation) or platform not in ('waiting', *MUSIC):
+        raise RuntimeError('Mac 暂时无法确定播放器')
+    return platform, generation
+
+
+def press(generation, action):
+    return ask_mac(f'{generation} {action}')
+
+
+def netease_bar(generation):
+    try:
+        record = json.loads(press(generation, 'bar-state'))
+    except ValueError:
+        return {}
+    if not isinstance(record, dict):
+        return {}
+    mid, _ = MUSIC['netease'].match(record)
+    if mid:
+        try:
+            record['album'] = next((song.album for song in MUSIC['netease'].queue().songs if song.mid == mid), '')
+        except QUEUE_ERRORS:
+            pass
+    return record
+
+
+QUEUE_ERRORS = (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError, plistlib.InvalidFileException)
+MEDIA_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+MODES = ('order', 'repeat', 'single', 'shuffle', 'heart')
+STALE_TARGET = 'Mac 上的播放器已切换，请重试'
+
+
 @functools.lru_cache(maxsize=3)
-def cover(key, album_mid):
-    r = read_media(artwork=True)
-    if track_key(r, match_song(r)[0]) != key:
-        raise LookupError
-    data = base64.b64decode(r.get('artworkData') or '')
-    if not data and isinstance(album_mid,str) and re.fullmatch('[a-zA-Z0-9]+', album_mid):
-        url = 'https://y.gtimg.cn/music/photo_new/T002R300x300M000' + album_mid + '.jpg'
-        with urllib.request.urlopen(url,timeout=6) as response:
-            data = response.read(2000000)
+def cover(platform, key, album_mid, mid):
+    music = MUSIC[platform]
+    record = music.media(artwork=True)
+    data = b''
+    if track_key(platform, record, music.match(record)[0]) == key:
+        try:
+            data = base64.b64decode(record.get('artworkData') or '')
+        except binascii.Error:
+            pass
+    if not data:
+        try:
+            data = music.fallback_cover(album_mid, mid)
+        except QUEUE_ERRORS as error:
+            raise LookupError from error
     if data.startswith(b'\xff\xd8'):
         return 'image/jpeg', data
     if data.startswith(b'\x89PNG'):
@@ -135,48 +183,65 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(200, (WEB/name).read_bytes(), kind)
         if not self.authorized():
             return self.reply(401, {'device':DEVICE})
-        if path == '/api/volume':
-            return self.volume()
-        if path == '/api/mode':
-            return self.playback_mode()
-        if path == '/api/queue':
-            return self.queue(parse_qs(url.query).get('revision', [''])[0])
         try:
-            state = player.state()
+            selection = target()
+            platform, generation = selection
+            if path in ('/api/volume', '/api/mode', '/api/queue'):
+                if not self.target_matches(selection):
+                    return
+                if path == '/api/volume':
+                    return self.volume(generation)
+                if path == '/api/mode':
+                    return self.playback_mode(generation)
+                return self.queue(selection, parse_qs(url.query).get('revision', [''])[0])
+            state = player.state(*selection, fallback=netease_bar)
             if path == '/api/state':
-                if parse_qs(url.query).get('queue') == ['1']:
+                if platform in MUSIC and parse_qs(url.query).get('queue') == ['1']:
                     try:
-                        queue = queue_snapshot()
+                        queue = MUSIC[platform].queue(generation)
                         state['queue'] = {'revision':queue.revision, 'current':queue_index(queue, state)}
-                    except (OSError, ValueError, IndexError, KeyError, TypeError):
+                    except QUEUE_ERRORS:
                         pass
                 return self.reply(200, dict(state, device=DEVICE))
             if state['key'] and path == '/art/' + state['key']:
-                kind, data = cover(state['key'], state['albumMid'])
+                kind, data = cover(platform, state['key'], state['albumMid'], state['mid'])
                 return self.send_data(200, data, kind, cache='private, max-age=86400')
-            if state['mid'] and path == '/lyrics/' + state['mid']:
-                return self.reply(200, lyrics(state['mid']))
+            if state['mid'] and path == '/lyrics/' + platform + '/' + state['mid']:
+                return self.reply(200, lyrics(platform, state['mid']))
             return self.reply(404, {})
         except LookupError:
             return self.reply(404, {})
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            return self.reply(503, {'error':'暂时无法读取 QQ 音乐'})
+        except MEDIA_ERRORS:
+            return self.reply(503, {'error':'Mac 暂时无法读取播放信息'})
 
-    def queue(self, revision):
+    def target_matches(self, selection):
+        platform, generation = selection
+        if self.headers.get('X-LyricPhase-Target') != generation:
+            self.reply(409, {'error':STALE_TARGET})
+            return False
+        if platform not in MUSIC:
+            self.reply(409, {'error':'请先在 Mac 打开选中的播放器'})
+            return False
+        return True
+
+    def queue(self, selection, revision):
+        platform, generation = selection
         try:
-            queue = queue_snapshot()
-            state = player.state()
+            queue = MUSIC[platform].queue(generation)
+            state = player.state(*selection, fallback=netease_bar)
         except FileNotFoundError:
             return self.reply(200, {'revision':'', 'current':-1, 'tracks':[]})
-        except (OSError, ValueError, IndexError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
-            return self.reply(503, {'error':'暂时无法读取 QQ 音乐播放列表'})
+        except QUEUE_ERRORS + MEDIA_ERRORS:
+            return self.reply(503, {'error':'暂时无法读取播放列表'})
         result = {'revision':queue.revision, 'current':queue_index(queue, state)}
         if queue.revision != revision:
             result['tracks'] = [dict(title=song.title, artist=song.artist, duration=song.duration)
                                 if song and song.title else None for song in queue.tracks]
         return self.reply(200, result)
 
-    def play_queue(self):
+    def play_queue(self, selection):
+        platform, generation = selection
+        music = MUSIC[platform]
         length = self.headers.get('Content-Length', '')
         if not re.fullmatch(r'[0-9]{1,3}', length) or not 1 <= int(length) <= 128:
             return self.reply(400, {'error':'曲目位置无效'})
@@ -190,28 +255,38 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {'error':'曲目位置无效'})
         with control_lock:
             try:
-                queue = queue_snapshot()
-            except (OSError, ValueError, IndexError, KeyError, TypeError):
-                return self.reply(503, {'error':'暂时无法读取 QQ 音乐播放列表'})
+                queue = music.queue(generation)
+            except QUEUE_ERRORS:
+                return self.reply(503, {'error':'暂时无法读取播放列表'})
             if revision != queue.revision:
                 return self.reply(409, {'error':'播放列表已更新，请重新选歌'})
             if index >= len(queue.tracks) or not queue.tracks[index] or not queue.tracks[index].title:
                 return self.reply(400, {'error':'曲目位置无效'})
-            track = queue.tracks[index]
-            if not track.song_id:
-                return self.reply(409, {'error':'这首歌缺少 QQ 音乐歌曲编号，无法静默点播'})
-            # QQ 音乐按歌曲编号选择队列里第一次出现的位置。
-            if any(song and song.song_id == track.song_id for song in queue.tracks[:index]):
-                return self.reply(409, {'error':'这首歌在队列中重复，无法静默切到这一行'})
-            result = press(f'queue-play {track.song_id}')
+            if platform == 'netease':
+                try:
+                    state = player.state(*selection, fresh=True, fallback=netease_bar)
+                    if state['playing'] and queue_index(queue, state) == index:
+                        if target() != selection:
+                            return self.reply(409, {'error':STALE_TARGET})
+                        return self.reply(200, {'error':''})
+                except MEDIA_ERRORS:
+                    return self.reply(503, {'error':'暂时无法读取网易云音乐播放状态'})
+            try:
+                command = music.queue_command(queue, index)
+            except ValueError as error:
+                return self.reply(409, {'error':str(error)})
+            result = press(generation, command)
             if result == 'ok':
                 deadline = time.monotonic() + 5
-                result = 'QQ 音乐未确认播放这首歌'
+                result = music.label + '未确认播放这首歌'
                 while time.monotonic() < deadline:
                     try:
-                        current = queue_snapshot()
-                        state = player.state(fresh=True)
-                    except (OSError, ValueError, IndexError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+                        if target() != selection:
+                            result = STALE_TARGET
+                            break
+                        current = music.queue(generation)
+                        state = player.state(*selection, fresh=True, fallback=netease_bar)
+                    except QUEUE_ERRORS + MEDIA_ERRORS:
                         break
                     if current.revision != revision:
                         result = '播放列表已更新，请重新选歌'
@@ -222,21 +297,23 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(0.10)
         return self.reply(200 if result == 'ok' else 409, {'error':'' if result == 'ok' else result})
 
-    def playback_mode(self, advance=False):
+    def playback_mode(self, generation, advance=False):
         with control_lock:
-            result = press('mode-next' if advance else 'mode')
-            if advance and result in ('order','single','shuffle'):
+            result = press(generation, 'mode-next' if advance else 'mode')
+            if advance and result in MODES:
                 # 切换会重建 QQ 音乐菜单，旧菜单项仍保留之前的勾选状态。
                 deadline = time.monotonic() + 1.5
-                while press('mode') != result:
+                while (observed := press(generation, 'mode')) != result:
+                    if observed == STALE_TARGET:
+                        return self.reply(409, {'error':observed})
                     if time.monotonic() >= deadline:
-                        return self.reply(409, {'error':'QQ 音乐未确认播放模式'})
+                        return self.reply(409, {'error':'播放器未确认播放模式'})
                     time.sleep(0.06)
-        if result in ('order','single','shuffle'):
+        if result in MODES:
             return self.reply(200, {'mode':result})
         return self.reply(409, {'error':result})
 
-    def volume(self, setting=False):
+    def volume(self, generation, setting=False):
         command = 'volume'
         if setting:
             length = self.headers.get('Content-Length', '')
@@ -247,12 +324,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {'error':'音量无效'})
             command += ' ' + value.decode('ascii')
         with control_lock:
-            result = press(command)
+            result = press(generation, command)
         if result.isdigit() and 0 <= int(result) <= 100:
             return self.reply(200, {'volume':int(result)})
         return self.reply(409, {'error':result})
 
-    def seek(self):
+    def seek(self, selection):
+        _, generation = selection
         length = self.headers.get('Content-Length', '')
         if not re.fullmatch(r'[0-9]{1,3}', length) or not 1 <= int(length) <= 256:
             return self.reply(400, {})
@@ -268,19 +346,59 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {'error':'进度无效'})
         with control_lock:
             try:
-                state = player.state(fresh=True)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                return self.reply(503, {'error':'暂时无法读取 QQ 音乐'})
+                state = player.state(*selection, fresh=True, fallback=netease_bar)
+            except MEDIA_ERRORS:
+                return self.reply(503, {'error':'暂时无法读取播放状态'})
             if state['key'] != key:
                 return self.reply(409, {'error':'歌曲已切换，请重新拖动'})
             if not state['canSeek'] or seconds > state['duration']:
                 return self.reply(409, {'error':'当前歌曲无法跳到该位置'})
-            result = press('seek ' + str(seconds))
-            if result == 'ok':
-                if play and not state['playing']:
-                    result = press('play')
-                player.did_seek(key, seconds)
+            if selection[0] == 'netease':
+                result = self.seek_netease(selection, state, seconds, play)
+            else:
+                result = press(generation, 'seek ' + str(seconds))
+                if result == 'ok':
+                    if play and not state['playing']:
+                        result = press(generation, 'play')
+                    player.did_seek(key, seconds)
         return self.reply(200 if result == 'ok' else 409, {'error':'' if result == 'ok' else result})
+
+    def seek_netease(self, selection, initial, seconds, play):
+        _, generation = selection
+        key = initial['key']
+        command = 'seek ' + str(seconds)
+        start = play and not initial['playing']
+        result = press(generation, command)
+        if start and result != STALE_TARGET:
+            result = press(generation, 'play')
+        if result != 'ok':
+            return result
+
+        def observed(timeout, require_position):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                current = player.state(*selection, fresh=True, fallback=netease_bar)
+                if current['key'] and current['key'] != key:
+                    return False
+                if current['key'] == key and (not play or current['playing']):
+                    if not require_position or abs(current['position'] - seconds) < 1.8:
+                        return True
+                time.sleep(0.09)
+            return False
+
+        try:
+            if observed(1.4, require_position=True):
+                return 'ok'
+            # 长暂停后网易云可能先接收跳转指令，恢复播放时再从原来的位置重建会话。
+            if start and observed(1, require_position=False):
+                result = press(generation, command)
+                if result != 'ok':
+                    return result
+                if observed(1.2, require_position=True):
+                    return 'ok'
+        except MEDIA_ERRORS:
+            return '暂时无法读取网易云音乐进度'
+        return '网易云音乐未确认进度调整'
 
     def do_POST(self):
         if self.headers.get('X-Grain-Request') != '1':
@@ -303,19 +421,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(200,b'{}',cookie='grain='+TOKEN+'; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict')
         if not self.authorized():
             return self.reply(401, {})
+        try:
+            selection = target()
+        except MEDIA_ERRORS:
+            return self.reply(503, {'error':'Mac 暂时无法确定播放器'})
+        if not self.target_matches(selection):
+            return
+        _, generation = selection
         if self.path == '/api/control/seek':
-            return self.seek()
+            return self.seek(selection)
         if self.path == '/api/control/queue':
-            return self.play_queue()
+            return self.play_queue(selection)
         if self.path == '/api/control/volume':
-            return self.volume(setting=True)
+            return self.volume(generation, setting=True)
         if self.path == '/api/control/mode':
-            return self.playback_mode(advance=True)
+            return self.playback_mode(generation, advance=True)
         action = self.path.split('/')[-1]
         if self.path != '/api/control/'+action or action not in ('play','pause','next','previous'):
             return self.reply(404, {})
         with control_lock:
-            result = press(action)
+            result = press(generation, action)
             if result == 'ok':
                 with player.lock:
                     player.force_refresh = True
