@@ -6,9 +6,9 @@
 <key>CFBundleIdentifier</key><string>com.local.grainplayer</string>
 <key>CFBundleName</key><string>LyricPhase</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>2</string>
-<key>CFBundleShortVersionString</key><string>1.0.1</string>
+<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>1.1.0</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>LSUIElement</key><true/>
-<key>NSLocalNetworkUsageDescription</key><string>供同一局域网内的 iPad 查看歌词和遥控 QQ 音乐。</string>
+<key>NSLocalNetworkUsageDescription</key><string>供同一局域网内的 iPad 查看歌词和遥控 Mac 上选中的音乐播放器。</string>
 </dict></plist>

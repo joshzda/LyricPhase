@@ -12,9 +12,10 @@
   var lyricPreview = el('lyricPreview'), lyricBrowse = null, lyricBrowseTimer;
   var volumeButton = el('volumeButton'), volumePanel = el('volumePanel'), volumeRange = el('volumeRange');
   var volumeRevision = 0, volumeTouch = null, confirmedVolume = null, volumeWriting = false;
+  var volumeReading = false, volumeMouseDown = false, nextVolumeRead = 0;
   var queueButton = el('queueButton'), queuePanel = el('queuePanel'), queueTracks = el('queueTracks');
   var queueGeneration = 0, queueLoading = false, queueRevision = '', queueCurrent = -1, nextQueueRead = 0;
-  var modeLabels = {order:'顺序播放', single:'单曲循环', shuffle:'随机播放'};
+  var modeLabels = {order:'顺序播放', repeat:'列表循环', single:'单曲循环', shuffle:'随机播放', heart:'心动模式'};
   var modeRevision = 0, modeWriting = false, modeReading = false, nextModeRead = 0, shownMode = '';
   var awake = null, awakeTried = false, pageActive = true;
   var awakeOption = el('keepAwake');
@@ -136,6 +137,9 @@
     xhr.open(method, path, true);
     xhr.timeout = timeout || (path.indexOf('/lyrics/') === 0 ? 9500 : 7000);
     if (method === 'POST') { xhr.setRequestHeader('X-Grain-Request', '1'); }
+    if (state && state.target && /^\/api\/(control\/|volume$|mode$|queue[?])/.test(path)) {
+      xhr.setRequestHeader('X-LyricPhase-Target', state.target);
+    }
     xhr.onload = function () {
       var data;
       try { data = JSON.parse(xhr.responseText); } catch (ignore) { data = {}; }
@@ -164,9 +168,10 @@
   }
   function controls() {
     var enabled = online && state && state.key && !sending;
-    volumeButton.disabled = !online || !paired || volumeWriting;
-    queueButton.disabled = !online || !paired;
-    el('modeButton').disabled = !online || !paired || modeWriting;
+    var selected = online && paired && state && state.player;
+    volumeButton.disabled = !selected || volumeWriting;
+    queueButton.disabled = !selected;
+    el('modeButton').disabled = !selected || modeWriting;
     if ((!online || !paired) && !volumePanel.hidden) { closeVolume(); }
     if (queueButton.disabled && !queuePanel.hidden) { closeQueue(); }
     slider.disabled = !(enabled && paired && state.canSeek && state.duration >= 1);
@@ -180,6 +185,18 @@
     el('pauseShape').setAttribute('display', playing ? 'inline' : 'none');
     el('toggle').setAttribute('aria-label', playing ? '暂停' : '播放');
   }
+  function showMode(mode) {
+    shownMode = mode;
+    var order = mode === 'order' && state.platform === 'netease';
+    el('modeOrder').setAttribute('display', order ? 'inline' : 'none');
+    el('modeLoop').setAttribute('display', !order && mode !== 'shuffle' && mode !== 'heart' ? 'inline' : 'none');
+    el('modeShuffle').setAttribute('display', mode === 'shuffle' ? 'inline' : 'none');
+    el('modeSingle').setAttribute('display', mode === 'single' ? 'inline' : 'none');
+    el('modeHeart').setAttribute('display', mode === 'heart' ? 'inline' : 'none');
+    var label = mode ? modeLabels[mode] + '，轻点切换播放模式' : '切换播放模式';
+    el('modeButton').setAttribute('aria-label', label);
+    el('modeButton').title = label;
+  }
   function syncMode(advance) {
     var revision = ++modeRevision;
     modeWriting = advance;
@@ -192,19 +209,12 @@
       controls();
       if (status !== 200 || !modeLabels[data.mode]) {
         nextModeRead = Date.now() + 5000;
-        if (advance) { message(data.error || '无法确认 QQ 音乐播放模式'); }
+        if (advance) { message(data.error || '无法确认播放模式'); refresh(); }
         return;
       }
       nextModeRead = 0;
       if (advance) { message(modeLabels[data.mode]); }
-      if (shownMode === data.mode) { return; }
-      shownMode = data.mode;
-      el('modeLoop').setAttribute('display', data.mode === 'shuffle' ? 'none' : 'inline');
-      el('modeShuffle').setAttribute('display', data.mode === 'shuffle' ? 'inline' : 'none');
-      el('modeSingle').setAttribute('display', data.mode === 'single' ? 'inline' : 'none');
-      var label = modeLabels[data.mode] + '，轻点切换播放模式';
-      el('modeButton').setAttribute('aria-label', label);
-      el('modeButton').title = label;
+      if (shownMode !== data.mode) { showMode(data.mode); }
     });
   }
   el('modeButton').onclick = function () { if (!modeWriting) { syncMode(true); } };
@@ -217,26 +227,38 @@
   function closeVolume() {
     volumeRevision++;
     volumeTouch = null;
+    volumeMouseDown = false;
+    volumeReading = false;
+    volumeWriting = false;
     volumePanel.hidden = true;
     volumeButton.setAttribute('aria-expanded', 'false');
   }
   function syncVolume(value) {
-    var writing = typeof value === 'number', revision = ++volumeRevision;
+    var writing = typeof value === 'number';
     if (writing && value === confirmedVolume) { return; }
-    volumeRange.disabled = true;
+    var revision = ++volumeRevision;
+    volumeRange.disabled = writing || confirmedVolume === null;
     volumeWriting = writing;
+    volumeReading = !writing;
     controls();
     request(writing ? 'POST' : 'GET', writing ? '/api/control/volume' : '/api/volume',
       writing ? String(value) : null, function (status, data) {
-        if (writing) { volumeWriting = false; controls(); }
         if (revision !== volumeRevision) { return; }
+        volumeWriting = volumeReading = false;
+        nextVolumeRead = Date.now() + 900;
+        controls();
         if (status !== 200 || typeof data.volume !== 'number') {
-          closeVolume(); message(data.error || '无法确认 QQ 音乐音量'); return;
+          if (writing || confirmedVolume === null) {
+            closeVolume(); message(data.error || '无法确认播放器音量'); refresh();
+          }
+          return;
         }
-        confirmedVolume = data.volume;
-        showVolume(confirmedVolume);
+        if (writing || (volumeTouch === null && !volumeMouseDown)) {
+          confirmedVolume = data.volume;
+          showVolume(confirmedVolume);
+        }
         volumeRange.disabled = false;
-      });
+      }, writing ? 10000 : undefined);
   }
   volumeButton.onclick = function () {
     if (!volumePanel.hidden) { closeVolume(); return; }
@@ -249,17 +271,21 @@
     syncVolume();
   };
   function volumeStop(value) {
+    if (state.platform === 'netease') { return Math.round(value); }
     var offset = (value - confirmedVolume) / 10;
     var lower = Math.max(0, confirmedVolume + Math.floor(offset) * 10);
     var upper = Math.min(100, confirmedVolume + Math.ceil(offset) * 10);
     return value - lower < upper - value ? lower : upper;
   }
+  volumeRange.onmousedown = function () { volumeMouseDown = true; };
+  window.addEventListener('mouseup', function () { volumeMouseDown = false; });
   volumeRange.oninput = function () { showVolume(volumeStop(Number(this.value))); };
   volumeRange.onchange = function () { syncVolume(volumeStop(Number(this.value))); };
   volumeRange.onkeydown = function (event) {
     if (event.keyCode < 37 || event.keyCode > 40 || this.disabled) { return; }
     event.preventDefault();
-    var value = Math.max(0, Math.min(100, confirmedVolume + (event.keyCode === 38 || event.keyCode === 39 ? 10 : -10)));
+    var step = state.platform === 'netease' ? 5 : 10;
+    var value = Math.max(0, Math.min(100, confirmedVolume + (event.keyCode === 38 || event.keyCode === 39 ? step : -step)));
     showVolume(value); syncVolume(value);
   };
   function touchVolume(touch) {
@@ -367,15 +393,16 @@
   }
   function playQueueTrack(index, button) {
     if (sending || !queueRevision || queueButton.disabled) { return; }
-    var generation = ++queueGeneration;
+    var generation = ++queueGeneration, target = state.target;
     queueLoading = false;
     sending = true;
     button.classList.add('busy');
     controls();
     request('POST', '/api/control/queue', JSON.stringify({revision: queueRevision, index: index}), function (status, data) {
-      sending = false;
       button.classList.remove('busy');
-      if (status !== 200) { message(data.error || 'QQ 音乐未确认点歌'); }
+      if (state.target !== target) { return; }
+      sending = false;
+      if (status !== 200) { message(data.error || '播放器未确认点歌'); }
       if (generation === queueGeneration && status === 200 && index !== queueCurrent) { markQueueCurrent(index, true); }
       nextQueueRead = 0;
       controls(); render(); refresh();
@@ -439,7 +466,7 @@
     var preview = drag || pendingSeek;
     renderProgress(preview && preview.key === state.key ? preview.seconds : pos);
     if (lyricBrowse && lyricBrowse.centers) { return; }
-    if (!state.key) { line('', '等待 QQ 音乐播放', ''); return; }
+    if (!state.key) { line('', state.player ? '等待' + state.player + '播放' : '等待 Mac 打开播放器', ''); return; }
     if (!rows.length) { line('', lyricLoading ? '正在读取歌词' : '暂无同步歌词', ''); return; }
     var i = lyricIndex(pos);
     line(i > 0 ? rows[i - 1].text : '', i >= 0 ? rows[i].text : '前奏', i + 1 < rows.length ? rows[i + 1].text : '');
@@ -450,8 +477,9 @@
     }
     if (!id || loadedLyrics || lyricLoading || Date.now() < lyricRetry) { return; }
     lyricLoading = true;
-    request('GET', '/lyrics/' + encodeURIComponent(id), null, function (status, data) {
-      if (lyricId !== id) { return; }
+    var target = state.target;
+    request('GET', '/lyrics/' + id, null, function (status, data) {
+      if (state.target !== target || lyricId !== id) { return; }
       lyricLoading = false;
       if (status === 200 && Array.isArray(data)) {
         // 只调整歌词的显示时刻。密集短句最多提前半个句间距，同一时间戳一起切换。
@@ -572,20 +600,38 @@
   }
   function accept(data) {
     var wasOnline = online, changedTrack = state && state.key !== data.key;
+    var changedTarget = !state || state.target !== data.target;
     state = data; online = true; anchor = performance.now();
+    if (changedTarget) {
+      closeQueue(); closeVolume(); clearDrag(); clearLyricBrowse();
+      queueRevision = ''; confirmedVolume = null;
+      modeRevision++; modeWriting = modeReading = false; nextModeRead = 0;
+      sending = false; pendingSeek = null;
+      lyricId = null; rows = []; loadedLyrics = lyricLoading = false;
+      clearTimeout(clearArtTimer); el('cover').hidden = true;
+      artKey = ''; loadingArt = null;
+      showMode('');
+      document.title = 'LyricPhase' + (data.player ? ' · ' + data.player : '');
+      var volumeLabel = (data.player || '播放器') + '音量';
+      volumeButton.setAttribute('aria-label', volumeLabel);
+      volumeRange.setAttribute('aria-label', volumeLabel);
+      volumePanel.setAttribute('aria-label', volumeLabel);
+    }
     if (!wasOnline) { message(''); }
     showPair(false);
-    if (!modeWriting && !modeReading && (!wasOnline || Date.now() >= nextModeRead)) { syncMode(false); }
+    if (data.player && !modeWriting && !modeReading && (!wasOnline || Date.now() >= nextModeRead)) { syncMode(false); }
     var queuePosition = data.queue;
     if (!queuePanel.hidden && queuePosition && queuePosition.revision === queueRevision && queuePosition.current !== queueCurrent) {
       var row = queueRow(queuePosition.current);
       markQueueCurrent(queuePosition.current, row && row.classList.contains('busy'));
     }
-    el('title').textContent = data.title || 'QQ 音乐';
-    el('artist').textContent = data.artist;
+    if (!volumePanel.hidden && !volumeWriting && !volumeReading && volumeTouch === null && !volumeMouseDown &&
+        Date.now() >= nextVolumeRead) { syncVolume(); }
+    el('title').textContent = data.title || data.player || 'LyricPhase';
+    el('artist').textContent = [data.artist, data.album].filter(Boolean).join(' · ');
     el('device').textContent = data.device;
     updateCover(data.key);
-    updateLyrics(data.mid);
+    updateLyrics(data.mid ? data.platform + '/' + encodeURIComponent(data.mid) : null);
     controls(); render();
     if (changedTrack || Date.now() >= nextQueueRead) { syncQueue(); }
   }
@@ -618,8 +664,10 @@
     if (!online || !state || !state.key || sending) { return; }
     sending = true; controls();
     pendingSeek = seek || null;
+    var target = state.target;
     var body = seek ? JSON.stringify({key: seek.key, position: seek.seconds, play: seek.play}) : null;
     request('POST','/api/control/' + action,body,function (status, data) {
+      if (!state || state.target !== target) { return; }
       sending = false;
       pendingSeek = null;
       if (status === 200 && seek && state.key === seek.key) {
@@ -628,7 +676,7 @@
       }
       if (status !== 200) { message(data.error || '未收到操作确认'); }
       controls(); render(); refresh();
-    }, seek && seek.play ? 18000 : undefined);
+    }, seek && seek.play ? 18000 : 10000);
   }
   function clearDrag() {
     drag = null;
