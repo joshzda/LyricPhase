@@ -34,6 +34,7 @@ cmake -S "$media_src" -B "$temp/media-build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OBJC_COMPILER="$(xcrun --sdk macosx --find clang)" -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
 cmake --build "$temp/media-build" --parallel
 cmake --install "$temp/media-build" --prefix "$runtime/media"
+cp Mac/MediaReader.pl "$runtime/media/bin/"
 cp "$media_src/mediaremote-adapter/LICENSE" "$runtime/media/LICENSE"
 
 for arch do

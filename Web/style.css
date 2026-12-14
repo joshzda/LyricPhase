@@ -62,13 +62,14 @@ h1,p{margin:0}
 .change{animation:ink .16s ease-out}@keyframes ink{from{opacity:.68}to{opacity:1}}
 
 #transport{position:relative;flex:none;display:flex;flex-direction:column;align-items:center;padding:10px 0 0}
-.buttons{display:flex;align-items:center;width:100%;max-width:460px}
+.buttons{display:flex;align-items:center;width:100%;max-width:300px}
+.buttons.qqSettings{max-width:460px}
 .buttons>div{position:relative;flex:1;min-width:0}
 /* 进度条两侧等宽留白，右侧容纳独立的播放列表入口。 */
 .progressRow{position:relative;display:flex;justify-content:center;width:100%;padding:0 72px}
 .time{width:100%;max-width:580px}
 button,input{font:inherit}
-button{cursor:pointer;-webkit-tap-highlight-color:transparent}
+button{cursor:pointer;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
 button:active{opacity:.7}
 svg{display:block;width:100%;height:100%;fill:currentColor}
 .buttons button,#queueButton{
@@ -83,6 +84,7 @@ svg{display:block;width:100%;height:100%;fill:currentColor}
 }
 .buttons button:enabled:active,#queueButton:enabled:active{background:#504a40;opacity:1}
 .buttons .primary:enabled:active{background:#dba066}
+.buttons button:enabled:active svg{transform:scale(.91)}
 .buttons button:disabled,#queueButton:disabled{opacity:.4}
 #queueButton{position:absolute;top:0;right:0;width:56px;height:48px;margin:0}
 #queueButton svg{width:36px;height:36px}
@@ -111,9 +113,11 @@ svg{display:block;width:100%;height:100%;fill:currentColor}
   width:100%;min-height:48px;padding:5px 12px;border:0;border-radius:8px;
   background:transparent;color:#f1efe7;text-align:left;-webkit-appearance:none;
 }
+button.queueTrack:enabled:active{background:#504a40}
+button.queueTrack:disabled{opacity:.55}
+button.queueTrack[aria-busy=true]{opacity:1;color:#ffd398;background:#44392e}
 .queueTrack>span{display:inline-block;vertical-align:middle}
-.queueTrack[aria-current=true],.queueTrack:enabled:active{background:#44392e;color:#ffd398}
-.queueTrack.busy,.queueTrack:disabled{opacity:.55}
+.queueTrack[aria-current=true]{background:#44392e;color:#ffd398}
 .queueOrder,.queueLength{color:#c6c1b6;font:12px/1 Menlo,monospace}
 .queueOrder{position:relative;width:42px;text-align:center}
 .queueTrack[aria-current=true] .queueOrder{color:transparent}
@@ -128,6 +132,10 @@ svg{display:block;width:100%;height:100%;fill:currentColor}
 .queueText strong{font-size:15px;font-weight:600}
 .queueText small{color:#b8b4a8;font-size:12px;line-height:1.45}
 .queueLength{width:60px;text-align:right}
+.nativeQueue button.queueTrack:enabled:not([aria-current=true]) .queueLength:before{
+  content:"";display:inline-block;vertical-align:middle;margin:-2px 6px 0 0;
+  border-style:solid;border-width:4px 0 4px 6px;border-color:transparent transparent transparent #f3b873;
+}
 .time{display:flex;align-items:center;color:#d0cabe;font:14px/20px Menlo,monospace}
 .time span{flex:0 0 5ch;min-width:0;text-align:right;white-space:nowrap}
 .time span:last-child{text-align:left}

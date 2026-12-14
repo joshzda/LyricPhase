@@ -1,3 +1,5 @@
+"""局域网页面、配对与遥控接口。播放指令和回执的处理见 playback。"""
+
 import base64
 import binascii
 import errno
@@ -6,89 +8,60 @@ import hmac
 import json
 import math
 import os
-import plistlib
-import secrets
-import select
 import re
-import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from music import MUSIC, Player, lyrics, queue_index, track_key
+import netease_settings as netease
+import playback
+from music import MUSIC, lyrics, qq_selectable_rows, queue_index, track_key
+from playback import (
+    MEDIA_ERRORS,
+    QUEUE_ERRORS,
+    ROW_SUPERSEDED,
+    STALE_TARGET,
+    STEP_MERGED,
+    NeteaseReleaseError,
+    control_lock,
+    netease_choices,
+    netease_setting_locks,
+    qq_setting_locks,
+    select_netease_row,
+    select_qq_row,
+)
 
+SKIP_HEADER = 'X-LyricPhase-Skip'
+QQ_MODES = ('order', 'single', 'shuffle')
 WEB = Path(__file__).resolve().parent.parent / 'Web'
 DEVICE = os.environ['GRAIN_DEVICE']
 PIN = os.environ.pop('GRAIN_PIN')
 TOKEN = os.environ.pop('GRAIN_TOKEN')
-player = Player()
-control_lock = threading.Lock()
-ipc_lock = threading.Lock()
-ipc_buffer = bytearray()
 pair_lock = threading.Lock()
 failures = {}
 
 
-def ask_mac(action):
-    with ipc_lock:
-        request_id = secrets.token_hex(8)
-        print('command', request_id, action, flush=True)
-        deadline = time.monotonic() + 7
-        while time.monotonic() < deadline:
-            if b'\n' in ipc_buffer:
-                end = ipc_buffer.index(b'\n')
-                line = bytes(ipc_buffer[:end]).decode()
-                del ipc_buffer[:end + 1]
-                parts = line.split(' ', 1)
-                if len(parts) == 2 and parts[0] == request_id:
-                    return parts[1]
-                continue
-            ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.monotonic()))
-            if not ready or not (chunk := os.read(sys.stdin.fileno(), 4096)):
-                break
-            ipc_buffer.extend(chunk)
-    return 'Mac 控制超时'
+def allows_queue_selection(platform):
+    return platform in ('qq', 'netease')
 
 
-def target():
-    generation, _, platform = ask_mac('target').partition(' ')
-    if not re.fullmatch(r'[0-9a-f-]{36}', generation) or platform not in ('waiting', *MUSIC):
-        raise RuntimeError('Mac 暂时无法确定播放器')
-    return platform, generation
-
-
-def press(generation, action):
-    return ask_mac(f'{generation} {action}')
-
-
-def netease_bar(generation):
-    try:
-        record = json.loads(press(generation, 'bar-state'))
-    except ValueError:
-        return {}
-    if not isinstance(record, dict):
-        return {}
-    mid, _ = MUSIC['netease'].match(record)
-    if mid:
+def cover(platform, key, album_mid, mid):
+    if platform == 'netease':
         try:
-            record['album'] = next((song.album for song in MUSIC['netease'].queue().songs if song.mid == mid), '')
-        except QUEUE_ERRORS:
-            pass
-    return record
-
-
-QUEUE_ERRORS = (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError, plistlib.InvalidFileException)
-MEDIA_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
-MODES = ('order', 'repeat', 'single', 'shuffle', 'heart')
-STALE_TARGET = 'Mac 上的播放器已切换，请重试'
+            return MUSIC[platform].album_cover(mid)
+        except QUEUE_ERRORS + (LookupError,):
+            # 媒体会话里的小图只在离线或无法确定专辑时使用，不能覆盖高清缓存。
+            return media_cover(platform, key, album_mid, mid)
+    return media_cover(platform, key, album_mid, mid)
 
 
 @functools.lru_cache(maxsize=3)
-def cover(platform, key, album_mid, mid):
+def media_cover(platform, key, album_mid, mid):
     music = MUSIC[platform]
     record = music.media(artwork=True)
     data = b''
@@ -97,7 +70,7 @@ def cover(platform, key, album_mid, mid):
             data = base64.b64decode(record.get('artworkData') or '')
         except binascii.Error:
             pass
-    if not data:
+    if not data and platform == 'qq':
         try:
             data = music.fallback_cover(album_mid, mid)
         except QUEUE_ERRORS as error:
@@ -117,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send_data(self, status, data, kind='application/json', cookie=None, cache='no-store'):
+    def send_data(self, status, data, kind='application/json', cookie=None, cache='no-store', headers=None):
         self.send_response(status)
         self.send_header('Content-Type', kind)
         self.send_header('Content-Length', str(len(data)))
@@ -126,16 +99,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Frame-Options', 'DENY')
         if cookie:
             self.send_header('Set-Cookie', cookie)
-        self.end_headers()
-        self.wfile.write(data)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            # 网页切歌或唤醒时会主动撤销旧轮询，不能再向同一连接写错误回执。
+            self.close_connection = True
 
     def reply(self, status, obj):
-        self.send_data(status, json.dumps(obj,ensure_ascii=False).encode())
+        self.send_data(status, json.dumps(obj, ensure_ascii=False).encode())
 
     def send_awake_video(self):
         data = (WEB / 'awake.mp4').read_bytes()
         size = len(data)
         start, end = 0, size - 1
+        headers = {'Accept-Ranges': 'bytes'}
         requested = self.headers.get('Range')
         if requested:
             # Safari 探测 MP4 头部并按字节范围读取、跳转。
@@ -149,23 +129,15 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 start = size
             if start > end:
-                self.send_response(416)
-                self.send_header('Content-Range', 'bytes */%d' % size)
-                self.end_headers()
-                return
-        self.send_response(206 if requested else 200)
-        self.send_header('Content-Type', 'video/mp4')
-        self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('Content-Length', str(end - start + 1))
-        if requested:
-            self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
-        self.end_headers()
-        self.wfile.write(data[start:end + 1])
+                headers['Content-Range'] = f'bytes */{size}'
+                return self.send_data(416, b'', 'video/mp4', headers=headers)
+            headers['Content-Range'] = f'bytes {start}-{end}/{size}'
+        self.send_data(206 if requested else 200, data[start : end + 1], 'video/mp4', headers=headers)
 
     def authorized(self):
         cookie = SimpleCookie()
         try:
-            cookie.load(self.headers.get('Cookie',''))
+            cookie.load(self.headers.get('Cookie', ''))
             item = cookie.get('grain')
             return item and hmac.compare_digest(item.value.encode(), TOKEN.encode())
         except ValueError:
@@ -176,51 +148,81 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path
         if path == '/awake.mp4':
             return self.send_awake_video()
-        assets = {'/':('index.html','text/html; charset=utf-8'), '/player.js':('player.js','application/javascript'),
-                  '/style.css':('style.css','text/css'), '/grain.png':('grain.png','image/png'), '/icon.png':('icon.png','image/png')}
+        assets = {
+            '/': ('index.html', 'text/html; charset=utf-8'),
+            '/player.js': ('player.js', 'application/javascript'),
+            '/style.css': ('style.css', 'text/css'),
+            '/grain.png': ('grain.png', 'image/png'),
+            '/icon.png': ('icon.png', 'image/png'),
+        }
         if path in assets:
             name, kind = assets[path]
-            return self.send_data(200, (WEB/name).read_bytes(), kind)
+            return self.send_data(200, (WEB / name).read_bytes(), kind)
         if not self.authorized():
-            return self.reply(401, {'device':DEVICE})
+            return self.reply(401, {'device': DEVICE})
         try:
-            selection = target()
+            selection = playback.target()
             platform, generation = selection
-            if path in ('/api/volume', '/api/mode', '/api/queue'):
+            if platform in MUSIC and path in ('/api/volume', '/api/mode'):
                 if not self.target_matches(selection):
                     return
-                if path == '/api/volume':
-                    return self.volume(generation)
-                if path == '/api/mode':
-                    return self.playback_mode(generation)
+                setting = self.netease_setting if platform == 'netease' else self.qq_setting
+                return setting(selection, path.rsplit('/', 1)[1])
+            if path == '/api/queue':
+                if not self.target_matches(selection):
+                    return
                 return self.queue(selection, parse_qs(url.query).get('revision', [''])[0])
-            state = player.state(*selection, fallback=netease_bar)
+            if path != '/api/state' and not path.startswith(('/art/', '/lyrics/')):
+                return self.reply(404, {})
+            state = playback.player.state(*selection)
             if path == '/api/state':
-                if platform in MUSIC and parse_qs(url.query).get('queue') == ['1']:
+                if platform == 'netease':
+                    state['nativeSettings'] = playback.press(generation, 'netease-settings') == 'ok'
+                # 顺序连点需要点按当时的版本与行号，不要求先在 iPad 打开列表。
+                if allows_queue_selection(platform):
                     try:
                         queue = MUSIC[platform].queue(generation)
-                        state['queue'] = {'revision':queue.revision, 'current':queue_index(queue, state)}
+                        state['queue'] = {'revision': queue.revision, 'current': queue_index(queue, state)}
+                        if platform == 'netease' and state.get('nativeSettings'):
+                            state['queue']['size'] = len(queue.tracks)
+                            state['queue']['merge'] = bool(
+                                state.get('mid')
+                                and state['queue']['current'] >= 0
+                                and queue.netease_random is not None
+                            )
+                            progress = playback.netease_rows.progress
+                            if progress and progress[:2] == (selection, queue.revision):
+                                state['queue']['locating'] = dict(
+                                    index=progress[2], done=progress[3], total=progress[4]
+                                )
                     except QUEUE_ERRORS:
                         pass
                 return self.reply(200, dict(state, device=DEVICE))
             if state['key'] and path == '/art/' + state['key']:
                 kind, data = cover(platform, state['key'], state['albumMid'], state['mid'])
-                return self.send_data(200, data, kind, cache='private, max-age=86400')
+                if playback.target() != selection or playback.player.state(*selection)['key'] != state['key']:
+                    return self.reply(404, {})
+                # 网易云可能临时回退到 100 像素的媒体图，不能让浏览器把它保存一天。
+                cache = 'no-store' if platform == 'netease' else 'private, max-age=86400'
+                return self.send_data(200, data, kind, cache=cache)
             if state['mid'] and path == '/lyrics/' + platform + '/' + state['mid']:
-                return self.reply(200, lyrics(platform, state['mid']))
+                rows = lyrics(platform, state['mid'])
+                if playback.target() != selection or playback.player.state(*selection)['key'] != state['key']:
+                    return self.reply(404, {})
+                return self.reply(200, rows)
             return self.reply(404, {})
         except LookupError:
             return self.reply(404, {})
         except MEDIA_ERRORS:
-            return self.reply(503, {'error':'Mac 暂时无法读取播放信息'})
+            return self.reply(503, {'error': 'Mac 暂时无法读取播放信息'})
 
     def target_matches(self, selection):
         platform, generation = selection
         if self.headers.get('X-LyricPhase-Target') != generation:
-            self.reply(409, {'error':STALE_TARGET})
+            self.reply(409, {'error': STALE_TARGET})
             return False
         if platform not in MUSIC:
-            self.reply(409, {'error':'请先在 Mac 打开选中的播放器'})
+            self.reply(409, {'error': '请先在 Mac 打开选中的播放器'})
             return False
         return True
 
@@ -228,106 +230,320 @@ class Handler(BaseHTTPRequestHandler):
         platform, generation = selection
         try:
             queue = MUSIC[platform].queue(generation)
-            state = player.state(*selection, fallback=netease_bar)
+            state = playback.player.state(*selection)
         except FileNotFoundError:
-            return self.reply(200, {'revision':'', 'current':-1, 'tracks':[]})
+            return self.reply(200, {'revision': '', 'current': -1, 'tracks': []})
         except QUEUE_ERRORS + MEDIA_ERRORS:
-            return self.reply(503, {'error':'暂时无法读取播放列表'})
-        result = {'revision':queue.revision, 'current':queue_index(queue, state)}
+            return self.reply(503, {'error': '暂时无法读取播放列表'})
+        result = {'revision': queue.revision, 'current': queue_index(queue, state)}
+        if platform == 'netease':
+            visible = netease_choices(selection, queue, state, result['current'])
+            if playback.target() != selection:
+                return self.reply(409, {'error': STALE_TARGET})
+            # 不能把旧曲序上的可用行交给新列表。
+            try:
+                if MUSIC[platform].queue(generation).revision != queue.revision:
+                    return self.reply(409, {'error': '网易云播放列表已更新，正在重新读取'})
+            except QUEUE_ERRORS:
+                return self.reply(503, {'error': '暂时无法确认网易云播放列表'})
+            result['canSelect'] = bool(visible)
+            result['selectableRows'] = sorted(visible)
         if queue.revision != revision:
-            result['tracks'] = [dict(title=song.title, artist=song.artist, duration=song.duration)
-                                if song and song.title else None for song in queue.tracks]
+            result['tracks'] = [
+                dict(title=song.title, artist=song.artist, duration=song.duration) if song and song.title else None
+                for song in queue.tracks
+            ]
+        if platform == 'qq':
+            result['canSelect'] = result['current'] >= 0
+            if 'tracks' in result:
+                for row, selectable in zip(result['tracks'], qq_selectable_rows(queue)):
+                    if row:
+                        row['selectable'] = selectable
         return self.reply(200, result)
 
-    def play_queue(self, selection):
+    def netease_setting(self, selection, name, writing=False):
         platform, generation = selection
-        music = MUSIC[platform]
+        if platform != 'netease' or name not in netease_setting_locks:
+            return self.reply(404, {})
+        desired = None
+        if writing and name == 'mode':
+            length = self.headers.get('Content-Length', '')
+            if not re.fullmatch('[5-7]', length):
+                return self.reply(400, {'error': '播放模式无效'})
+            raw = self.rfile.read(int(length))
+            if len(raw) != int(length) or not raw.isascii() or raw.decode() not in netease.NEXT_MODE:
+                return self.reply(400, {'error': '播放模式无效'})
+            desired = raw.decode()
+        elif writing:
+            length = self.headers.get('Content-Length', '')
+            if not re.fullmatch('[1-3]', length):
+                return self.reply(400, {'error': '音量无效'})
+            data = self.rfile.read(int(length))
+            if len(data) != int(length) or not re.fullmatch(rb'100|[1-9]?[0-9]', data):
+                return self.reply(400, {'error': '音量无效'})
+            desired = int(data)
+        # 定位期间允许读取实际模式，避免慢速选歌导致网页轮询超时。
+        with netease_setting_locks[name] if writing or name == 'volume' else nullcontext():
+            if playback.target() != selection:
+                return self.reply(409, {'error': STALE_TARGET})
+            status = playback.press(generation, 'netease-settings')
+            if status != 'ok':
+                return self.reply(409, {'error': status})
+            if name == 'mode':
+                info = netease.read('modeInfo')
+                if not info:
+                    return self.reply(409, {'error': '暂时无法确认网易云当前模式'})
+                mode, can_advance = info
+                if writing and desired != mode:
+                    if not can_advance or netease.NEXT_MODE.get(mode) != desired:
+                        return self.reply(409, {'error': '当前播放模式已变化或不支持切换'})
+                    # 原生按钮只前进一档，以实际起点约束动作，绝不补按或改用全屏菜单。
+                    if playback.target() != selection:
+                        return self.reply(409, {'error': STALE_TARGET})
+                    if desired == 'shuffle':
+                        playback.player.before_shuffle(generation)
+                    status = playback.press(generation, 'netease-advance-' + mode)
+                    if status != 'ok':
+                        return self.reply(409, {'error': status})
+                    deadline = time.monotonic() + 2.5
+                    while time.monotonic() < deadline:
+                        time.sleep(0.045)
+                        if playback.target() != selection:
+                            return self.reply(409, {'error': STALE_TARGET})
+                        info = netease.read('modeInfo')
+                        if info and info[0] != mode:
+                            mode, can_advance = info
+                            break
+                    if mode != desired:
+                        return self.reply(409, {'error': '网易云未确认目标播放模式'})
+                if playback.target() != selection:
+                    return self.reply(409, {'error': STALE_TARGET})
+                return self.reply(200, {'mode': mode, 'canAdvance': can_advance})
+            info = netease.read('volumeInfo')
+            if info is None:
+                return self.reply(409, {'error': '暂时无法确认网易云当前设置'})
+            current, restore = info
+            if writing and desired != current:
+                try:
+                    commands = netease.volume_plan(current, desired, restore)
+                except ValueError:
+                    return self.reply(409, {'error': '网易云音量起点已改变，请重新调整'})
+                # 网易云约半秒合并保存一次设置。每档只投递一次，最后核对落点。
+                # 在菜单响应间隔内释放 IPC，允许播放、暂停、切换目标等指令插入。
+                deadline = time.monotonic() + 3.5
+                # 需要组合菜单与滚动时，在改变音量前先核实音量条未被覆盖。
+                if not commands[0].startswith('fine-') and any(c.startswith('fine-') for c in commands):
+                    status = playback.press(generation, 'netease-check-rail')
+                    if status != 'ok':
+                        return self.reply(409, {'error': status})
+                for i, command in enumerate(commands):
+                    if i:
+                        time.sleep(0.085 if commands[i - 1].startswith('fine-') else 0.065)
+                    if playback.target() != selection:
+                        return self.reply(409, {'error': STALE_TARGET})
+                    if time.monotonic() >= deadline:
+                        return self.reply(409, {'error': '网易云音量调整超时'})
+                    status = playback.press(generation, 'netease-' + command)
+                    if status != 'ok':
+                        return self.reply(409, {'error': status})
+                delay = 0.018
+                while time.monotonic() < deadline:
+                    time.sleep(delay)
+                    if playback.target() != selection:
+                        return self.reply(409, {'error': STALE_TARGET})
+                    info = netease.read('volumeInfo')
+                    if info is not None:
+                        current, restore = info
+                        if current == desired:
+                            break
+                    delay = min(0.07, delay * 1.35)
+                if current != desired:
+                    return self.reply(409, {'error': '网易云未确认目标音量，请重新调整'})
+            if playback.target() != selection:
+                return self.reply(409, {'error': STALE_TARGET})
+            response = {name: current}
+            if current == 0 and restore is not None:
+                response['restoreVolume'] = restore
+            return self.reply(200, response)
+
+    def qq_setting(self, selection, name, writing=False):
+        platform, generation = selection
+        if platform != 'qq' or name not in ('volume', 'mode'):
+            return self.reply(404, {})
+        command = name
+        desired = None
+        if writing:
+            length = self.headers.get('Content-Length', '')
+            if not re.fullmatch('[1-7]', length):
+                return self.reply(400, {'error': '设置值无效'})
+            data = self.rfile.read(int(length))
+            if name == 'volume':
+                if not re.fullmatch(rb'100|[1-9]?[0-9]', data):
+                    return self.reply(400, {'error': '音量无效'})
+            elif data not in tuple(mode.encode('ascii') for mode in QQ_MODES):
+                return self.reply(400, {'error': '播放模式无效'})
+            desired = data.decode('ascii')
+            command += ' ' + desired
+        with qq_setting_locks[name]:
+            if playback.target() != selection:
+                return self.reply(409, {'error': STALE_TARGET})
+            result = playback.press(generation, command)
+            if writing and name == 'mode' and result == 'pending':
+                deadline = time.monotonic() + 3
+                delay = 0.025
+                while time.monotonic() < deadline:
+                    time.sleep(delay)
+                    if playback.target() != selection:
+                        return self.reply(409, {'error': STALE_TARGET})
+                    result = playback.press(generation, 'mode')
+                    if result in (desired, STALE_TARGET):
+                        break
+                    delay = min(0.1, delay * 1.5)
+            if playback.target() != selection:
+                return self.reply(409, {'error': STALE_TARGET})
+        if name == 'volume' and re.fullmatch('100|[1-9]?[0-9]', result):
+            if writing and result != desired:
+                return self.reply(409, {'error': 'QQ 未确认目标音量'})
+            return self.reply(200, {'volume': int(result)})
+        if name == 'mode' and result in QQ_MODES:
+            if writing and result != desired:
+                return self.reply(409, {'error': 'QQ 未确认播放模式'})
+            return self.reply(200, {'mode': result})
+        return self.reply(409, {'error': result})
+
+    def netease_row(self, selection, payload, relative):
+        revision, index = payload['revision'], payload['index']
+        try:
+            queue = MUSIC['netease'].queue(selection[1])
+            if (
+                queue.revision != revision
+                or index >= len(queue.tracks)
+                or not queue.tracks[index]
+                or queue.netease_random is None
+                or not queue.tracks[index].mid
+                or sum(t is not None and t.mid == queue.tracks[index].mid for t in queue.tracks) != 1
+            ):
+                return self.reply(409, {'error': '网易云队列已变化，请重新选歌'})
+            if relative:
+                identifier = self.headers.get(SKIP_HEADER)
+                step = playback.netease_rows.step
+                if (
+                    not identifier
+                    or not step
+                    or not step.matches(selection, identifier, payload['delta'])
+                    or not step.prepare(queue, index, payload['key'], payload['delta'], netease.read('mode'))
+                ):
+                    return self.reply(409, {'error': '本次连续切歌已失效'})
+            superseded = playback.netease_rows.register(
+                selection,
+                None if relative else payload.get('client'),
+                None if relative else payload.get('sequence'),
+            )
+            if superseded is None:
+                return self.reply(202, {'superseded': True})
+            with control_lock, netease_setting_locks['mode']:
+                options = None
+                if relative:
+                    if playback.netease_rows.step is not step or not step.matches(
+                        selection, identifier, payload['delta']
+                    ):
+                        return self.reply(409, {'error': '本次连续切歌已失效'})
+                    options = (step, payload['delta'], payload['key'])
+                playback.netease_rows.step = None
+                result = select_netease_row(selection, revision, index, superseded, options)
+            if result == ROW_SUPERSEDED or superseded.is_set():
+                return self.reply(202, {'superseded': True})
+            return self.reply(200 if result == 'ok' else 409, {'error': '' if result == 'ok' else result})
+        except NeteaseReleaseError as error:
+            return self.reply(503, {'error': str(error)})
+        except QUEUE_ERRORS + MEDIA_ERRORS:
+            return self.reply(503, {'error': '暂时无法确认网易云播放列表'})
+
+    def play_queue_row(self, selection, *, relative=False):
         length = self.headers.get('Content-Length', '')
-        if not re.fullmatch(r'[0-9]{1,3}', length) or not 1 <= int(length) <= 128:
-            return self.reply(400, {'error':'曲目位置无效'})
+        if not re.fullmatch(r'[0-9]{1,3}', length) or not 1 <= int(length) <= 192:
+            return self.reply(400, {'error': '曲目位置无效'})
         try:
             payload = json.loads(self.rfile.read(int(length)))
             revision, index = payload['revision'], payload['index']
-            if (not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{32}', revision)
-                    or type(index) is not int or index < 0):
+            if (
+                type(index) is not int
+                or index < 0
+                or not isinstance(revision, str)
+                or not re.fullmatch('[0-9a-f]{32}', revision)
+            ):
                 raise ValueError
+            options = {}
+            if relative:
+                delta, key = payload['delta'], payload['key']
+                if (
+                    type(delta) is not int
+                    or not 2 <= abs(delta) <= 999999
+                    or not isinstance(key, str)
+                    or not re.fullmatch('[0-9a-f]{32}', key)
+                ):
+                    raise ValueError
+                options = dict(delta=delta, key=key)
+            elif 'delta' in payload:
+                raise ValueError
+            elif 'client' in payload or 'sequence' in payload:
+                client, sequence = payload['client'], payload['sequence']
+                if (
+                    not isinstance(client, str)
+                    or not re.fullmatch('[a-z0-9]{1,16}-[a-z0-9]{1,24}', client)
+                    or type(sequence) is not int
+                    or not 1 <= sequence <= 2**53 - 1
+                ):
+                    raise ValueError
         except (ValueError, KeyError, TypeError):
-            return self.reply(400, {'error':'曲目位置无效'})
-        with control_lock:
+            return self.reply(400, {'error': '曲目位置无效'})
+        if selection[0] == 'netease':
+            if not relative and 'client' not in payload:
+                return self.reply(400, {'error': '缺少本次点歌标识，请刷新页面'})
+            if relative and not self.headers.get(SKIP_HEADER):
+                # 无首击标识的旧客户端不能在网易云发起相对点播。
+                return self.reply(404, {})
+            return self.netease_row(selection, payload, relative)
+        identifier = self.headers.get(SKIP_HEADER) if relative else None
+        if not relative:
+            # 先拒绝失效版本和无效行，避免旧列表上的点击挤掉有效请求。
             try:
-                queue = music.queue(generation)
+                queue = MUSIC['qq'].queue(selection[1])
+                if (
+                    queue.revision != revision
+                    or not 0 <= index < len(queue.tracks)
+                    or not qq_selectable_rows(queue)[index]
+                ):
+                    return self.reply(409, {'error': '列表已变化或该行不可点播，请重新选歌'})
             except QUEUE_ERRORS:
-                return self.reply(503, {'error':'暂时无法读取播放列表'})
-            if revision != queue.revision:
-                return self.reply(409, {'error':'播放列表已更新，请重新选歌'})
-            if index >= len(queue.tracks) or not queue.tracks[index] or not queue.tracks[index].title:
-                return self.reply(400, {'error':'曲目位置无效'})
-            if platform == 'netease':
-                try:
-                    state = player.state(*selection, fresh=True, fallback=netease_bar)
-                    if state['playing'] and queue_index(queue, state) == index:
-                        if target() != selection:
-                            return self.reply(409, {'error':STALE_TARGET})
-                        return self.reply(200, {'error':''})
-                except MEDIA_ERRORS:
-                    return self.reply(503, {'error':'暂时无法读取网易云音乐播放状态'})
+                return self.reply(503, {'error': '暂时无法读取 QQ 播放列表'})
+            superseded = playback.qq_rows.register(selection, payload.get('client'), payload.get('sequence'))
+            if superseded is None:
+                return self.reply(202, {'superseded': True})
+            options['superseded'] = superseded
+        if identifier:
+            step = playback.qq_rows.step
+            if not step or not step.matches(selection, identifier, delta):
+                return self.reply(409, {'error': '本次连续切歌已失效'})
+            step.continued.set()
+            options['step'] = step
+        with control_lock:
+            if not relative and superseded.is_set():
+                return self.reply(202, {'superseded': True})
+            if identifier and (
+                playback.qq_rows.step is not step or not step.matches(selection, identifier, delta)
+            ):
+                return self.reply(409, {'error': '本次连续切歌已失效'})
+            playback.qq_rows.step = None
             try:
-                command = music.queue_command(queue, index)
-            except ValueError as error:
-                return self.reply(409, {'error':str(error)})
-            result = press(generation, command)
-            if result == 'ok':
-                deadline = time.monotonic() + 5
-                result = music.label + '未确认播放这首歌'
-                while time.monotonic() < deadline:
-                    try:
-                        if target() != selection:
-                            result = STALE_TARGET
-                            break
-                        current = music.queue(generation)
-                        state = player.state(*selection, fresh=True, fallback=netease_bar)
-                    except QUEUE_ERRORS + MEDIA_ERRORS:
-                        break
-                    if current.revision != revision:
-                        result = '播放列表已更新，请重新选歌'
-                        break
-                    if state['playing'] and queue_index(current, state) == index:
-                        result = 'ok'
-                        break
-                    time.sleep(0.10)
-        return self.reply(200 if result == 'ok' else 409, {'error':'' if result == 'ok' else result})
-
-    def playback_mode(self, generation, advance=False):
-        with control_lock:
-            result = press(generation, 'mode-next' if advance else 'mode')
-            if advance and result in MODES:
-                # 切换会重建 QQ 音乐菜单，旧菜单项仍保留之前的勾选状态。
-                deadline = time.monotonic() + 1.5
-                while (observed := press(generation, 'mode')) != result:
-                    if observed == STALE_TARGET:
-                        return self.reply(409, {'error':observed})
-                    if time.monotonic() >= deadline:
-                        return self.reply(409, {'error':'播放器未确认播放模式'})
-                    time.sleep(0.06)
-        if result in MODES:
-            return self.reply(200, {'mode':result})
-        return self.reply(409, {'error':result})
-
-    def volume(self, generation, setting=False):
-        command = 'volume'
-        if setting:
-            length = self.headers.get('Content-Length', '')
-            if length not in ('1', '2', '3'):
-                return self.reply(400, {'error':'音量无效'})
-            value = self.rfile.read(int(length))
-            if not re.fullmatch(rb'(?:100|[1-9]?[0-9])', value):
-                return self.reply(400, {'error':'音量无效'})
-            command += ' ' + value.decode('ascii')
-        with control_lock:
-            result = press(generation, command)
-        if result.isdigit() and 0 <= int(result) <= 100:
-            return self.reply(200, {'volume':int(result)})
-        return self.reply(409, {'error':result})
+                result = select_qq_row(selection, revision, index, **options)
+            except QUEUE_ERRORS + MEDIA_ERRORS:
+                if relative or not superseded.is_set():
+                    return self.reply(503, {'error': '暂时无法读取 QQ 播放列表或播放状态'})
+                result = ROW_SUPERSEDED
+        if not relative and (result == ROW_SUPERSEDED or superseded.is_set()):
+            return self.reply(202, {'superseded': True})
+        return self.reply(200 if result == 'ok' else 409, {'error': '' if result == 'ok' else result})
 
     def seek(self, selection):
         _, generation = selection
@@ -338,117 +554,85 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(int(length)))
             key, seconds = payload['key'], payload['position']
             play = payload.get('play', False)
-            if (not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{32}', key)
-                    or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0
-                    or type(play) is not bool):
+            if (
+                not isinstance(key, str)
+                or not re.fullmatch(r'[0-9a-f]{32}', key)
+                or type(seconds) not in (int, float)
+                or not math.isfinite(seconds)
+                or seconds < 0
+                or type(play) is not bool
+            ):
                 raise ValueError
         except (ValueError, KeyError, TypeError):
-            return self.reply(400, {'error':'进度无效'})
-        with control_lock:
-            try:
-                state = player.state(*selection, fresh=True, fallback=netease_bar)
-            except MEDIA_ERRORS:
-                return self.reply(503, {'error':'暂时无法读取播放状态'})
-            if state['key'] != key:
-                return self.reply(409, {'error':'歌曲已切换，请重新拖动'})
-            if not state['canSeek'] or seconds > state['duration']:
-                return self.reply(409, {'error':'当前歌曲无法跳到该位置'})
-            if selection[0] == 'netease':
-                result = self.seek_netease(selection, state, seconds, play)
-            else:
-                result = press(generation, 'seek ' + str(seconds))
-                if result == 'ok':
-                    if play and not state['playing']:
-                        result = press(generation, 'play')
-                    player.did_seek(key, seconds)
-        return self.reply(200 if result == 'ok' else 409, {'error':'' if result == 'ok' else result})
+            return self.reply(400, {'error': '进度无效'})
+        return self.control(selection, 'seek', key=key, seconds=seconds, resume=play)
 
-    def seek_netease(self, selection, initial, seconds, play):
-        _, generation = selection
-        key = initial['key']
-        command = 'seek ' + str(seconds)
-        start = play and not initial['playing']
-        result = press(generation, command)
-        if start and result != STALE_TARGET:
-            result = press(generation, 'play')
-        if result != 'ok':
-            return result
-
-        def observed(timeout, require_position):
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                current = player.state(*selection, fresh=True, fallback=netease_bar)
-                if current['key'] and current['key'] != key:
-                    return False
-                if current['key'] == key and (not play or current['playing']):
-                    if not require_position or abs(current['position'] - seconds) < 1.8:
-                        return True
-                time.sleep(0.09)
-            return False
-
+    def control(self, selection, action, **options):
+        identifier = self.headers.get(SKIP_HEADER)
+        if identifier and (
+            not allows_queue_selection(selection[0])
+            or action not in ('previous', 'next')
+            or not re.fullmatch('[a-z0-9]{1,16}-[a-z0-9]{1,24}', identifier)
+        ):
+            return self.reply(400, {'error': '连续切歌标识无效'})
         try:
-            if observed(1.4, require_position=True):
-                return 'ok'
-            # 长暂停后网易云可能先接收跳转指令，恢复播放时再从原来的位置重建会话。
-            if start and observed(1, require_position=False):
-                result = press(generation, command)
-                if result != 'ok':
-                    return result
-                if observed(1.2, require_position=True):
-                    return 'ok'
+            result = playback.send_control(selection, action, identifier, **options)
         except MEDIA_ERRORS:
-            return '暂时无法读取网易云音乐进度'
-        return '网易云音乐未确认进度调整'
+            return self.reply(503, {'error': '暂时无法读取播放器的实际状态'})
+        if result == STEP_MERGED:
+            return self.reply(202, {'merged': True})
+        return self.reply(200 if result == 'ok' else 409, {'error': '' if result == 'ok' else result})
 
     def do_POST(self):
         if self.headers.get('X-Grain-Request') != '1':
             return self.reply(403, {})
         if self.path == '/api/pair':
-            length = self.headers.get('Content-Length','')
+            length = self.headers.get('Content-Length', '')
             if not length.isdigit() or int(length) != 6:
                 return self.reply(400, {})
             pin = self.rfile.read(6)
             with pair_lock:
                 ip = self.client_address[0]
                 now = time.monotonic()
-                recent = [t for t in failures.get(ip,[]) if now-t < 60]
+                recent = [t for t in failures.get(ip, []) if now - t < 60]
                 if len(recent) >= 8:
-                    return self.reply(429, {'error':'请在一分钟后再试'})
-                if not hmac.compare_digest(pin,PIN.encode()):
+                    return self.reply(429, {'error': '请在一分钟后再试'})
+                if not hmac.compare_digest(pin, PIN.encode()):
                     failures[ip] = recent + [now]
-                    return self.reply(403, {'error':'配对码有误'})
-                failures.pop(ip,None)
-            return self.send_data(200,b'{}',cookie='grain='+TOKEN+'; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict')
+                    return self.reply(403, {'error': '配对码有误'})
+                failures.pop(ip, None)
+            return self.send_data(
+                200, b'{}', cookie='grain=' + TOKEN + '; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict'
+            )
         if not self.authorized():
             return self.reply(401, {})
         try:
-            selection = target()
+            selection = playback.target()
         except MEDIA_ERRORS:
-            return self.reply(503, {'error':'Mac 暂时无法确定播放器'})
+            return self.reply(503, {'error': 'Mac 暂时无法确定播放器'})
         if not self.target_matches(selection):
             return
-        _, generation = selection
+        if self.path in ('/api/control/volume', '/api/control/mode'):
+            setting = self.netease_setting if selection[0] == 'netease' else self.qq_setting
+            try:
+                return setting(selection, self.path.rsplit('/', 1)[1], writing=True)
+            except MEDIA_ERRORS:
+                return self.reply(503, {'error': 'Mac 暂时无法确认播放器设置'})
+        if self.path in ('/api/control/queue', '/api/control/skip'):
+            if not allows_queue_selection(selection[0]):
+                return self.reply(404, {})
+            return self.play_queue_row(selection, relative=self.path == '/api/control/skip')
         if self.path == '/api/control/seek':
             return self.seek(selection)
-        if self.path == '/api/control/queue':
-            return self.play_queue(selection)
-        if self.path == '/api/control/volume':
-            return self.volume(generation, setting=True)
-        if self.path == '/api/control/mode':
-            return self.playback_mode(generation, advance=True)
         action = self.path.split('/')[-1]
-        if self.path != '/api/control/'+action or action not in ('play','pause','next','previous'):
+        if self.path != '/api/control/' + action or action not in ('play', 'pause', 'next', 'previous'):
             return self.reply(404, {})
-        with control_lock:
-            result = press(generation, action)
-            if result == 'ok':
-                with player.lock:
-                    player.force_refresh = True
-        return self.reply(200 if result == 'ok' else 409, {'error':'' if result == 'ok' else result})
+        return self.control(selection, action)
 
 
 if __name__ == '__main__':
     from music import TOOL
+
     if not TOOL or not os.access(TOOL, os.X_OK):
         print('error 无法加载播放信息组件，请重新安装 LyricPhase', flush=True)
         sys.exit(1)
@@ -458,7 +642,8 @@ if __name__ == '__main__':
         sys.exit(1)
     port = int(raw_port)
     try:
-        service = ThreadingHTTPServer(('', port), Handler)
+        host = '127.0.0.1' if os.environ.get('GRAIN_LOOPBACK_ONLY') == '1' else ''
+        service = ThreadingHTTPServer((host, port), Handler)
     except OSError as error:
         if error.errno == errno.EADDRINUSE:
             reason = f'端口 {port} 已被占用'
@@ -468,5 +653,15 @@ if __name__ == '__main__':
             reason = f'无法监听端口 {port}（{error.strerror}）'
         print('error ' + reason, flush=True)
         sys.exit(1)
-    print('ready', flush=True)
-    service.serve_forever()
+
+    def watch_assistant():
+        # 助手异常退出时，管道也会关闭。回收监听端口，避免留下孤立的服务。
+        try:
+            playback.mac_replies.receive(sys.stdin)
+        finally:
+            service.shutdown()
+
+    with service:
+        threading.Thread(target=watch_assistant, daemon=True).start()
+        print('ready', flush=True)
+        service.serve_forever(poll_interval=0.1)

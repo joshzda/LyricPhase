@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 
 enum PlayerPreference: String, CaseIterable {
     case auto, qq, netease
@@ -19,24 +18,25 @@ enum PlayerPreference: String, CaseIterable {
         case .netease: return "com.netease.163music"
         }
     }
-
-    var adapter: PlayerControls? {
-        switch self {
-        case .auto: return nil
-        case .qq: return QQControls()
-        case .netease: return NeteaseControls()
-        }
-    }
-}
-
-protocol PlayerControls {
-    func run(_ command: String, in app: NSRunningApplication, isCurrent: () -> Bool) -> String
 }
 
 final class PlayerSelection {
     private struct Target {
         let platform: PlayerPreference
         let app: NSRunningApplication
+    }
+
+    private let runningApps: (String) -> [NSRunningApplication]
+    private let confirmNetease: (NSRunningApplication) -> Bool
+    init(runningApps: @escaping (String) -> [NSRunningApplication] = {
+        NSRunningApplication.runningApplications(withBundleIdentifier: $0)
+    }, confirmNetease: @escaping (NSRunningApplication) -> Bool = { prior in
+        guard !prior.isTerminated, prior.processIdentifier > 0,
+              let live = NSRunningApplication(processIdentifier: prior.processIdentifier) else { return false }
+        return live == prior && !live.isTerminated && live.bundleIdentifier == PlayerPreference.netease.bundleIdentifier
+    }) {
+        self.runningApps = runningApps
+        self.confirmNetease = confirmNetease
     }
 
     private let lock = NSLock()
@@ -67,188 +67,200 @@ final class PlayerSelection {
 
     private func updateTarget() {
         let order: [PlayerPreference] = preference == .auto ? [.qq, .netease] : [preference]
-        let next = order.lazy.compactMap { platform -> Target? in
-            guard let id = platform.bundleIdentifier,
-                  let app = NSRunningApplication.runningApplications(withBundleIdentifier: id)
-                    .first(where: { !$0.isTerminated }) else { return nil }
-            return Target(platform: platform, app: app)
-        }.first
-        if current?.platform != next?.platform || current?.app.processIdentifier != next?.app.processIdentifier
-            || current?.app.launchDate != next?.app.launchDate {
+        var next: Target?
+        for platform in order {
+            guard let id = platform.bundleIdentifier else { continue }
+            if let app = runningApps(id).first(where: { !$0.isTerminated }) {
+                next = Target(platform: platform, app: app)
+                break
+            }
+            // 按包名枚举偶尔会漏掉仍在运行的网易云。只在按进程号重新核对为同一
+            // 应用实例时保留目标。切换平台、进程退出或重启仍立即使旧请求失效。
+            if platform == .netease, let prior = current, prior.platform == .netease,
+               confirmNetease(prior.app) {
+                next = prior
+                break
+            }
+        }
+        // NSRunningApplication 按应用实例比较，避免依赖可选的启动时间或可复用的 PID。
+        if current?.platform != next?.platform || current?.app != next?.app {
+            silence = nil
             generation = UUID().uuidString.lowercased()
         }
         current = next
     }
 
-    func respond(to request: String) -> String {
-        lock.lock()
-        updateTarget()
-        let target = current
-        let version = generation
-        lock.unlock()
-        if request == "target" { return version + " " + (target?.platform.rawValue ?? "waiting") }
-        let fields = request.split(separator: " ", maxSplits: 1)
-        guard fields.count == 2, fields[0] == version else { return "Mac 上的播放器已切换，请重试" }
-        guard let target = target, !target.app.isTerminated, let adapter = target.platform.adapter
-        else { return "请先在 Mac 打开选中的播放器" }
-        return adapter.run(String(fields[1]), in: target.app) {
+    // Bridge 断开或失去响应时也要恢复声音。正常结束由 finally 主动释放。
+    private var silence: NeteaseSilence?
+
+    private func expireSilence(_ current: NeteaseSilence) {
+        DispatchQueue.global().asyncAfter(deadline: current.deadline) { [weak self, weak current] in
+            guard let self = self, let current = current else { return }
             self.lock.lock()
             defer { self.lock.unlock() }
-            self.updateTarget()
-            return self.generation == version
+            guard self.silence === current else { return }
+            if current.deadline > .now() {
+                self.expireSilence(current)
+            } else {
+                self.silence = nil
+            }
         }
+    }
+
+    private func quietCommand(_ name: String, in app: NSRunningApplication) -> String {
+        let parts = name.split(separator: " ")
+        guard parts.count == 2, parts[1].count == 16, parts[1].allSatisfy({ $0.isHexDigit }) else {
+            return "网易云定位标识无效"
+        }
+        let identifier = String(parts[1])
+        if parts[0] == "silence" {
+            guard silence == nil, let session = NeteaseSilence(app, identifier: identifier) else {
+                return "无法单独静音网易云，请在 Mac 保留播放列表后重试"
+            }
+            silence = session
+            expireSilence(session)
+            return "ok"
+        }
+        guard let session = silence, session.identifier == identifier else { return "网易云定位已结束" }
+        if parts[0] == "release" {
+            guard session.release() else { return "网易云临时静音未能解除，请退出助手" }
+            silence = nil
+            return "ok"
+        }
+        return "无效的定位操作"
+    }
+
+    func respond(to request: String) -> String {
+        let fields = request.split(separator: " ", maxSplits: 1)
+        if fields.count == 2, fields[1].hasPrefix("netease-") {
+            let name = String(fields[1].dropFirst(8))
+            func withNetease<T>(_ body: (NSRunningApplication) -> T) -> T? {
+                lock.lock()
+                defer { lock.unlock() }
+                updateTarget()
+                guard generation == fields[0], let target = current, target.platform == .netease,
+                      target.app.bundleIdentifier == PlayerPreference.netease.bundleIdentifier,
+                      !target.app.isTerminated else { return nil }
+                return body(target.app)
+            }
+            let stale = "Mac 上的播放器已切换，请重试"
+            guard let app = withNetease({ $0 }) else { return stale }
+            guard let url = app.bundleURL, let bundle = Bundle(url: url),
+                  bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == "3.0.15",
+                  bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String == "2556" else {
+                return "暂未适配此版本的网易云音乐"
+            }
+            if name == "settings" { return "ok" }
+            if name == "session" { return String(app.processIdentifier) }
+            if name == "navigation" {
+                if #available(macOS 14.2, *) { return "quiet" }
+                return AXIsProcessTrusted() ? "panel" : "unavailable"
+            }
+            if name.hasPrefix("silence ") || name.hasPrefix("release ") {
+                return withNetease { self.quietCommand(name, in: $0) } ?? stale
+            }
+            if name.hasPrefix("rows ") || name.hasPrefix("direct ") {
+                guard let queue = NeteaseQueue(app) else { return "unavailable" }
+                let answer = queue.run(name) { action in
+                    withNetease { current in current == app && action() } ?? false
+                }
+                return withNetease { _ in answer } ?? stale
+            }
+            guard let setting = NeteaseSetting(rawValue: name) else { return "无效的网易云设置" }
+            let answer = setting.run(in: app) { action in
+                withNetease { current in current == app && action() } ?? false
+            }
+            return withNetease { _ in answer } ?? stale
+        }
+        if fields.count == 2, let setting = QQSetting(String(fields[1])) {
+            let version = String(fields[0])
+            // 每次菜单投递前重新校验。回读、等待 QQ 更新时不占用播放器选择锁。
+            func withQQ<T>(_ body: (NSRunningApplication) -> T) -> T? {
+                lock.lock()
+                defer { lock.unlock() }
+                updateTarget()
+                guard generation == version, let target = current, target.platform == .qq,
+                      target.app.bundleIdentifier == PlayerPreference.qq.bundleIdentifier,
+                      !target.app.isTerminated else { return nil }
+                return body(target.app)
+            }
+            let stale = "Mac 上的播放器已切换，请重试"
+            guard let app = withQQ({ $0 }) else { return stale }
+            let answer = setting.run(in: app) { action in
+                withQQ { _ in action() } ?? false
+            }
+            return withQQ { _ in answer } ?? stale
+        }
+        let reply = DispatchSemaphore(value: 0)
+        var accepted = false
+        func submit() -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            updateTarget()
+            if request == "target" { return generation + " " + (current?.platform.rawValue ?? "waiting") }
+            let parts = request.split(separator: " ", maxSplits: 1)
+            guard parts.count == 2, parts[0] == generation else { return "Mac 上的播放器已切换，请重试" }
+            guard let target = current, !target.app.isTerminated else { return "播放器未运行" }
+            var command = String(parts[1])
+            if command.hasPrefix("quiet-step ") {
+                let step = command.split(separator: " ")
+                guard step.count == 3, target.platform == .netease, let session = silence,
+                      step[1] == session.identifier, step[2] == "next" || step[2] == "previous",
+                      session.matches(target.app) else { return "网易云静音状态已失效，已停止切歌" }
+                session.deadline = .now() + 10
+                command = String(step[2])
+            }
+            if command.hasPrefix("queue-play ") {
+                guard target.platform == .qq, let id = Int64(command.dropFirst(11)), id > 0,
+                      let bundle = target.app.bundleURL,
+                      let url = URL(string: "qqmusicmac://cmd_count==1&&cmd_0==playsong&&id_0==\(id)") else { return "无法点播此队列行" }
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = false
+                config.addsToRecentItems = false
+                config.promptsUserIfNeeded = false
+                let pid = target.app.processIdentifier
+                NSWorkspace.shared.open([url], withApplicationAt: bundle, configuration: config) { app, error in
+                    accepted = error == nil && app?.processIdentifier == pid
+                    reply.signal()
+                }
+                return nil
+            }
+            // 在同一把锁内校验目标并投递，等待播放器回执时允许用户切换目标。
+            return sendMediaCommand(command, to: target.app) { success in
+                accepted = success
+                reply.signal()
+            } ? nil : "无法向选中的播放器发送此媒体指令"
+        }
+        if let error = submit() { return error }
+        guard reply.wait(timeout: .now() + 3) == .success else { return "播放器响应超时" }
+        return accepted ? "ok" : "播放器未接受媒体指令"
     }
 }
 
-private let qqID = PlayerPreference.qq.bundleIdentifier!
-
-func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
-    var value: CFTypeRef?
-    return AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success ? value : nil
-}
-
-// 后台播放器也可响应。始终传入本机来源和选中播放器的 bundle ID。
 private let mediaRemote = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY)
-func seekMusic(to seconds: Double, app: NSRunningApplication, label: String) -> String {
-    typealias Completion = @convention(block) (UInt32, NSArray?) -> Void
-    typealias Send = @convention(c) (UInt32, NSDictionary, AnyObject, NSString, UInt32, DispatchQueue, @escaping Completion) -> Bool
+
+private func sendMediaCommand(_ command: String, to app: NSRunningApplication, completion: @escaping (Bool) -> Void) -> Bool {
+    typealias Callback = @convention(block) (UInt32, NSArray?) -> Void
+    typealias Send = @convention(c) (UInt32, NSDictionary, AnyObject, NSString, UInt32, DispatchQueue, @escaping Callback) -> Bool
     typealias LocalOrigin = @convention(c) () -> Unmanaged<AnyObject>?
     guard !app.isTerminated, let bundle = app.bundleIdentifier, let framework = mediaRemote,
-          let sendSymbol = dlsym(framework, "MRMediaRemoteSendCommandToApp"),
+          let send = dlsym(framework, "MRMediaRemoteSendCommandToApp"),
           let originSymbol = dlsym(framework, "MRMediaRemoteGetLocalOrigin"),
-          let positionSymbol = dlsym(framework, "kMRMediaRemoteOptionPlaybackPosition"),
-          let origin = unsafeBitCast(originSymbol, to: LocalOrigin.self)()?.takeUnretainedValue()
-    else { return "当前 macOS 无法定向调整\(label)进度" }
-    let key = positionSymbol.assumingMemoryBound(to: NSString.self).pointee
-    let done = DispatchSemaphore(value: 0)
-    var accepted = false
-    let send = unsafeBitCast(sendSymbol, to: Send.self)
-    guard send(24, [key: seconds], origin, bundle as NSString, 0, .global(), { error, statuses in
-        accepted = error == 0 && (statuses as? [NSNumber] ?? []).allSatisfy { $0.intValue == 0 }
-        done.signal()
-    }) else { return "\(label)未接受进度调整" }
-    guard done.wait(timeout: .now() + 3) == .success else { return "\(label)未确认进度调整" }
-    return accepted ? "ok" : "\(label)未接受进度调整"
-}
-
-private func qqVolume() -> Int? {
-    CFPreferencesAppSynchronize(qqID as CFString)
-    guard let number = CFPreferencesCopyAppValue("volume" as CFString, qqID as CFString) as? NSNumber,
-          (0.0...1.0).contains(number.doubleValue) else { return nil }
-    return Int((number.doubleValue * 100).rounded())
-}
-
-private func setQQVolume(_ target: Int, from start: Int, using item: AXUIElement) -> String {
-    var current = start
-    // 此版 QQ 音乐的菜单每档 10 个百分点，手动拖过的音量可能从 59% 等中间值起步。
-    var step = 10
-    let direction = target > start ? 1 : -1
-    let deadline = ProcessInfo.processInfo.systemUptime + 3.5
-    while direction * (target - current) > 0 && ProcessInfo.processInfo.systemUptime < deadline {
-        let distance = abs(target - current)
-        let nextDistance = min(step, direction > 0 ? 100 - current : current)
-        if distance * 2 < nextDistance { break }
-        guard AXUIElementPerformAction(item, "AXPress" as CFString) == .success else { return "QQ 音乐未执行音量调整" }
-        // 菜单按档位调节。每次等播放器上报新值，避免重复发指令。
-        let waitUntil = min(deadline, ProcessInfo.processInfo.systemUptime + 0.7)
-        var next = current
-        repeat {
-            Thread.sleep(forTimeInterval: 0.025)
-            guard let value = qqVolume() else { return "无法读取 QQ 音乐音量" }
-            next = value
-        } while next == current && ProcessInfo.processInfo.systemUptime < waitUntil
-        guard direction * (next - current) > 0 else { return "QQ 音乐未确认音量调整" }
-        step = abs(next - current)
-        current = next
+          let origin = unsafeBitCast(originSymbol, to: LocalOrigin.self)()?.takeUnretainedValue() else { return false }
+    let code: UInt32
+    var options: [NSString: Any] = [:]
+    switch command {
+    case "play": code = 0
+    case "pause": code = 1
+    case "next": code = 4
+    case "previous": code = 5
+    default:
+        guard command.hasPrefix("seek "), let seconds = Double(command.dropFirst(5)), seconds.isFinite, seconds >= 0,
+              let symbol = dlsym(framework, "kMRMediaRemoteOptionPlaybackPosition") else { return false }
+        code = 24
+        options[symbol.assumingMemoryBound(to: NSString.self).pointee] = seconds
     }
-    if ProcessInfo.processInfo.systemUptime >= deadline && direction * (target - current) > 0 {
-        return "QQ 音乐音量调整超时"
-    }
-    return String(current)
-}
-
-func children(_ element: AXUIElement) -> [AXUIElement] {
-    return attribute(element,"AXChildren") as? [AXUIElement] ?? []
-}
-
-private func playbackMode(in menu: AXUIElement, advance: Bool) -> String {
-    let modes = [("order", ["顺序播放","Sequential Play","Play in Order"]),
-                 ("single", ["单曲循环","Repeat One","Repeat Song"]),
-                 ("shuffle", ["随机播放","Shuffle","Shuffle Play"])]
-    let entries = children(menu).flatMap(children)
-    let choices = modes.compactMap { (name, labels) -> (String, AXUIElement)? in
-        guard let item = entries.first(where: { labels.contains(attribute($0, "AXTitle") as? String ?? "") })
-        else { return nil }
-        return (name, item)
-    }
-    func selected() -> Int? {
-        return choices.firstIndex { !(attribute($0.1, "AXMenuItemMarkChar") as? String ?? "").isEmpty }
-    }
-    guard let index = selected() else { return "无法读取 QQ 音乐当前播放模式" }
-    if !advance { return choices[index].0 }
-    let next = (index + 1) % choices.count
-    guard next != index, AXUIElementPerformAction(choices[next].1, "AXPress" as CFString) == .success
-    else { return "QQ 音乐未切换播放模式" }
-    return choices[next].0
-}
-
-private func playQueueSong(_ id: Int64, in app: NSRunningApplication) -> String {
-    guard !app.isTerminated, let bundle = app.bundleURL,
-          let url = URL(string: "qqmusicmac://cmd_count==1&&cmd_0==playsong&&id_0==\(id)")
-    else { return "QQ 音乐暂时无法接收静默点歌指令" }
-
-    // 只把播放链接交给已运行的 QQ 音乐，后台服务会核对实际播放结果。
-    let configuration = NSWorkspace.OpenConfiguration()
-    configuration.activates = false
-    configuration.addsToRecentItems = false
-    configuration.promptsUserIfNeeded = false
-    let pid = app.processIdentifier
-    let delivered = DispatchSemaphore(value: 0)
-    NSWorkspace.shared.open([url], withApplicationAt: bundle, configuration: configuration) { target, error in
-        if error == nil && target?.processIdentifier == pid { delivered.signal() }
-    }
-    return delivered.wait(timeout: .now() + 2) == .success ? "ok" : "QQ 音乐未接收静默点歌指令"
-}
-
-struct QQControls: PlayerControls {
-    func run(_ command: String, in app: NSRunningApplication, isCurrent: () -> Bool) -> String {
-        if command.hasPrefix("queue-play ") {
-            guard let songID = Int64(command.dropFirst(11)), songID > 0 else { return "歌曲编号无效" }
-            return playQueueSong(songID, in: app)
-        }
-        guard AXIsProcessTrusted() else { return "在 Mac 菜单中点击「授权播放控制」" }
-        var action = command
-        var volumeChange: (target: Int, start: Int)?
-        if command == "volume" || command.hasPrefix("volume ") {
-            guard let level = qqVolume() else { return "无法读取 QQ 音乐音量" }
-            if command == "volume" { return String(level) }
-            guard let target = Int(command.dropFirst(7)), (0...100).contains(target) else { return "音量无效" }
-            if target == level { return String(level) }
-            action = target > level ? "louder" : "quieter"
-            volumeChange = (target, level)
-        }
-        if command.hasPrefix("seek "), let seconds = Double(command.dropFirst(5)), seconds.isFinite, seconds >= 0 {
-            return seekMusic(to: seconds, app: app, label: "QQ 音乐")
-        }
-        let element = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(element, 2)
-        let isMode = command == "mode" || command == "mode-next"
-        let labels = ["mode":["播放模式","Play Mode","Playback Mode"],
-                      "louder":["音量加","Volume Up","Increase Volume"], "quieter":["音量减","Volume Down","Decrease Volume"],
-                      "next":["下一首","Next","Next Track"], "previous":["上一首","Previous","Previous Track"],
-                      "play":["播放","继续播放","Play","Resume"], "pause":["暂停","Pause"]]
-        guard let wanted = labels[isMode ? "mode" : action], let raw = attribute(element,"AXMenuBar") else { return "无法读取 QQ 音乐菜单" }
-        for top in children(raw as! AXUIElement) {
-            guard ["播放控制","Playback","Controls"].contains(attribute(top,"AXTitle") as? String ?? "") else { continue }
-            let items = children(top).flatMap(children)
-            for item in items where wanted.contains(attribute(item,"AXTitle") as? String ?? "") {
-                if isMode { return playbackMode(in: item, advance: command == "mode-next") }
-                if let change = volumeChange { return setQQVolume(change.target, from: change.start, using: item) }
-                return AXUIElementPerformAction(item,"AXPress" as CFString) == .success ? "ok" : "QQ 音乐未执行该操作"
-            }
-            if let opposite = ["play":"pause", "pause":"play"][command], let names = labels[opposite],
-               items.contains(where: { names.contains(attribute($0,"AXTitle") as? String ?? "") }) { return "ok" }
-        }
-        return "当前版本的 QQ 音乐未提供对应菜单"
+    return unsafeBitCast(send, to: Send.self)(code, options as NSDictionary, origin, bundle as NSString, 0, .global()) { error, statuses in
+        completion(error == 0 && (statuses as? [NSNumber] ?? []).allSatisfy { $0.intValue == 0 })
     }
 }
