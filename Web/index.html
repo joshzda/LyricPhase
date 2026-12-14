@@ -37,13 +37,12 @@
 </main>
 <footer id="transport" aria-label="播放控制">
   <div class="buttons">
-    <div><button id="modeButton" type="button" aria-label="切换播放模式" disabled>
+    <div id="modeControl" hidden><button id="modeButton" type="button" aria-label="切换播放模式" disabled>
       <svg viewBox="0 0 32 32" aria-hidden="true">
         <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path id="modeLoop" d="M15.6 7h-6A4.6 4.6 0 0 0 5 11.6v8.8A4.6 4.6 0 0 0 9.6 25h2.6M13 4.7 15.6 7 13 9.3M16.4 25h6a4.6 4.6 0 0 0 4.6-4.6v-8.8A4.6 4.6 0 0 0 22.4 7h-2.6M19 22.7 16.4 25l2.6 2.3"/>
           <path id="modeSingle" d="m14.2 14.4 2.4-1.7v6.6" display="none"/>
           <path id="modeOrder" d="M6 8h19M6 16h19M6 24h19m-4-4 4 4-4 4" display="none"/>
-          <path id="modeHeart" d="M16 26 6.5 17a5.5 5.5 0 0 1 9.5-5.4 5.5 5.5 0 0 1 9.5 5.4Z" display="none"/>
           <path id="modeShuffle" d="M5 8h3.1c6 0 8 16 14.8 16H26M5 24h3.1c2.3 0 4-2 5.6-4.8m4.6-6.5C19.8 10 21.2 8 23 8h3m-3-3 3 3-3 3m0 10 3 3-3 3" display="none"/>
         </g>
       </svg>
@@ -67,16 +66,16 @@
         <path d="M9.4 8.7 20.6 16 9.4 23.3ZM24 9.5v13" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
     </button></div>
-    <div id="volumeControl">
-      <button id="volumeButton" type="button" aria-label="播放器音量" aria-expanded="false" aria-controls="volumePanel" disabled>
+    <div id="volumeControl" hidden>
+      <button id="volumeButton" type="button" aria-label="QQ 音乐音量" aria-expanded="false" aria-controls="volumePanel" disabled>
         <svg viewBox="0 0 32 32" aria-hidden="true">
           <path d="m6 11.5 8.8-4.6a2.5 2.5 0 0 1 3.7 2.2v13.8a2.5 2.5 0 0 1-3.7 2.2L6 20.5a2.5 2.5 0 0 1-1.3-2.2v-4.6A2.5 2.5 0 0 1 6 11.5Zm16.7-.9a6.2 6.2 0 0 1 0 10.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
       </button>
-      <div id="volumePanel" role="group" aria-label="播放器音量" hidden>
+      <div id="volumePanel" role="group" aria-label="QQ 音乐音量" hidden>
         <div class="volumeTrack">
           <div class="volumeRail" aria-hidden="true"><i id="volumeFill"></i></div>
-          <input id="volumeRange" type="range" min="0" max="100" value="0" aria-orientation="vertical" aria-label="播放器音量">
+          <input id="volumeRange" type="range" min="0" max="100" step="1" value="0" aria-orientation="vertical" aria-label="QQ 音乐音量">
         </div>
         <output id="volumeValue" for="volumeRange">…</output>
       </div>
@@ -99,7 +98,7 @@
   </div>
   <section id="queuePanel" aria-labelledby="queueTitle" hidden>
     <div class="queueHeading">
-      <h2 id="queueTitle">播放列表 <span id="queueCount"></span></h2>
+      <h2 id="queueTitle"><span id="queueLabel">播放列表（只读）</span> <span id="queueCount"></span></h2>
       <button id="closeQueue" type="button" aria-label="关闭播放列表">×</button>
     </div>
     <p id="queueStatus" role="status" hidden></p>

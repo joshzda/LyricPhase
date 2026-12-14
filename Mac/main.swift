@@ -41,6 +41,8 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var copyFeedback: DispatchWorkItem?
     private let selection = PlayerSelection()
     private let playerCommands = DispatchQueue(label: "LyricPhase 播放控制")
+    private let targetQueries = DispatchQueue(label: "LyricPhase 确认播放器")
+    private let queueQueries = DispatchQueue(label: "LyricPhase 查询队列")
     private var workspaceObservers: [NSObjectProtocol] = []
     private(set) var port: Int = {
         let saved = UserDefaults.standard.integer(forKey: "serverPort")
@@ -86,9 +88,14 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add("设置…", #selector(settings))
         if !AXIsProcessTrusted() {
-            add("授权播放控制", #selector(authorize))
+            add("授权音量、播放模式和点歌…", #selector(authorizeSettings))
         }
         add("退出 LyricPhase", #selector(quit))
+    }
+
+    // 只有用户主动选择此项才可发起授权，遥控请求和轮询均不弹窗。
+    @objc func authorizeSettings() {
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
     }
 
     @objc func settings() {
@@ -104,20 +111,13 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let field = NSTextField(string: String(port))
         field.widthAnchor.constraint(equalToConstant: 92).isActive = true
         field.setAccessibilityLabel("局域网服务端口")
-        let permission: NSView
-        if AXIsProcessTrusted() {
-            permission = NSTextField(labelWithString: "已授权")
-        } else {
-            permission = NSButton(title: "授权播放控制…", target: self, action: #selector(authorize))
-        }
         let player = NSPopUpButton()
         player.addItems(withTitles: PlayerPreference.allCases.map(\.title))
         player.selectItem(withTitle: selection.configured.title)
         player.setAccessibilityLabel("播放平台")
         let grid = NSGridView(views: [
             [NSTextField(labelWithString: "局域网端口"), field],
-            [NSTextField(labelWithString: "播放平台"), player],
-            [NSTextField(labelWithString: "播放控制权限"), permission]
+            [NSTextField(labelWithString: "播放平台"), player]
         ])
         grid.columnSpacing = 16
         grid.rowSpacing = 12
@@ -141,9 +141,6 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func authorize() {
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
-    }
     @objc func copyAddress(_ entry: NSMenuItem) {
         guard let address = entry.representedObject as? String else { return }
         let clipboard = NSPasteboard.general
@@ -220,6 +217,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
         starting = process
         status = server?.isRunning == true ? "正在切换到端口 \(requested)" : "正在启动端口 \(requested)"
         do { try process.run() } catch { failed("无法启动内置服务"); return }
+        let replies = DispatchQueue(label: "LyricPhase 控制回执")
         DispatchQueue.global().async {
             var buffer = Data()
             while true {
@@ -241,9 +239,22 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     buffer.removeSubrange(...end)
                     let parts = line.split(separator:" ",maxSplits:2).map(String.init)
                     if parts.first == "command", parts.count == 3 {
-                        self.playerCommands.async {
+                        // 和 Bridge/mac_bridge.py 一致，慢速的辅助功能查询不能阻塞暂停与目标确认。
+                        let command = parts[2].split(separator: " ", maxSplits: 2)
+                        let worker: DispatchQueue
+                        switch command.count >= 2 ? command[1] : "" {
+                        case "netease-rows":
+                            worker = self.queueQueries
+                        case "netease-settings", "netease-session", "netease-navigation":
+                            worker = self.targetQueries
+                        default:
+                            worker = parts[2] == "target" ? self.targetQueries : self.playerCommands
+                        }
+                        worker.async {
                             let result = self.selection.respond(to: parts[2])
-                            try? input.fileHandleForWriting.write(contentsOf: Data((parts[1] + " " + result + "\n").utf8))
+                            replies.async {
+                                try? input.fileHandleForWriting.write(contentsOf: Data((parts[1] + " " + result + "\n").utf8))
+                            }
                         }
                     } else if line == "ready" {
                         DispatchQueue.main.async {
@@ -252,7 +263,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             self.server = process
                             self.starting = nil
                             self.port = requested
-                            defaults.set(requested, forKey: "serverPort")
+                            if defaults.integer(forKey: "serverPort") != requested {
+                                defaults.set(requested, forKey: "serverPort")
+                            }
                             self.status = "遥控页已就绪"
                             if let old = old, old.isRunning { old.terminate() }
                         }
@@ -264,8 +277,18 @@ final class Assistant: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 }
+// 在创建菜单栏图标和配对服务前取得用户级互斥锁。不同安装目录、并发启动也只保留一份。
+// 进程结束时内核自动释放。锁文件保持原位，避免退出和新启动同时操作不同文件。
+let instance: SingleInstance
+do {
+    guard let owner = try SingleInstance.acquire() else { exit(0) }
+    instance = owner
+} catch {
+    NSLog("LyricPhase 无法取得单实例锁，已停止启动")
+    exit(1)
+}
 let application = NSApplication.shared
 let assistant = Assistant()
 application.setActivationPolicy(.accessory)
 application.delegate = assistant
-application.run()
+withExtendedLifetime(instance) { application.run() }
